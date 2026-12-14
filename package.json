@@ -1,0 +1,50 @@
+{
+  "name": "spore-acp",
+  "version": "0.1.0",
+  "description": "ACP (Agent Client Protocol) adapter for Spore powered by Pi",
+  "type": "module",
+  "license": "MIT",
+  "author": "Spore Intel",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sporeintel/spore-acp.git"
+  },
+  "homepage": "https://github.com/sporeintel/spore-acp#readme",
+  "bugs": {
+    "url": "https://github.com/sporeintel/spore-acp/issues"
+  },
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "spore",
+    "pi",
+    "coding-agent"
+  ],
+  "bin": {
+    "spore-acp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "pi-spore": "^0.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

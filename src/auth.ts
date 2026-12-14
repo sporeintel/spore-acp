@@ -1,0 +1,303 @@
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+export const DEFAULT_CLOUD_SERVER = "https://api.sporeintel.com";
+export const DEFAULT_ELP_URL = "http://127.0.0.1:18790";
+export const SPORE_KEY_DASHBOARD_URL = "https://app.sporeintel.com/code";
+export const ELP_HEALTH_TIMEOUT_MS = 1500;
+export const KEY_VALIDATE_TIMEOUT_MS = 10000;
+
+export interface SporeConfig {
+  serverUrl?: string;
+  apiKey?: string;
+}
+
+export interface AuthCheckResult {
+  authenticated: boolean;
+  source?: "env" | "config";
+  serverUrl?: string;
+  isElp?: boolean;
+}
+
+export function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  return trimmed.replace(/\/(?:api\/)?v1$/i, "");
+}
+
+export function isElpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(normalizeServerUrl(url));
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    return isLoopback && parsed.port === "18790";
+  } catch {
+    return false;
+  }
+}
+
+export function openaiBaseUrl(serverUrl: string, isElp = isElpUrl(serverUrl)): string {
+  const root = normalizeServerUrl(serverUrl);
+  return isElp ? `${root}/v1` : `${root}/api/v1`;
+}
+
+export function isValidApiKey(key: string): boolean {
+  const trimmed = key.trim();
+  return (
+    (trimmed.startsWith("sk_spore_") && trimmed.length > "sk_spore_".length) ||
+    (trimmed.startsWith("sk_local_") && trimmed.length > "sk_local_".length)
+  );
+}
+
+export function redactApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (trimmed.startsWith("sk_spore_")) return "sk_spore_****";
+  if (trimmed.startsWith("sk_local_")) return "sk_local_****";
+  return "****";
+}
+
+export function getConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return join(home, ".pi", "agent", "spore.json");
+}
+
+export function loadSporeConfig(env: NodeJS.ProcessEnv = process.env): SporeConfig {
+  const configPath = getConfigPath(env);
+  try {
+    if (!existsSync(configPath)) return {};
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const record = parsed as Record<string, unknown>;
+    return {
+      ...(typeof record.serverUrl === "string" ? { serverUrl: record.serverUrl } : {}),
+      ...(typeof record.apiKey === "string" ? { apiKey: record.apiKey } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveSporeConfigAtomic(config: SporeConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const configPath = getConfigPath(env);
+  const dir = dirname(configPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Best-effort permission tightening on platforms that support POSIX modes.
+  }
+
+  const tmpPath = join(dir, `.spore.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const content = `${JSON.stringify(config, null, 2)}\n`;
+  writeFileSync(tmpPath, content, { mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // Best-effort permission tightening.
+  }
+  renameSync(tmpPath, configPath);
+  return configPath;
+}
+
+export function checkAuth(env: NodeJS.ProcessEnv = process.env): AuthCheckResult {
+  const envKey = env.SPORE_API_KEY?.trim();
+  if (envKey && isValidApiKey(envKey)) {
+    const serverUrl = env.SPORE_SERVER_URL?.trim()
+      ? normalizeServerUrl(env.SPORE_SERVER_URL)
+      : envKey.startsWith("sk_local_")
+        ? DEFAULT_ELP_URL
+        : DEFAULT_CLOUD_SERVER;
+    return {
+      authenticated: true,
+      source: "env",
+      serverUrl,
+      isElp: isElpUrl(serverUrl),
+    };
+  }
+
+  const config = loadSporeConfig(env);
+  const storedKey = config.apiKey?.trim();
+  if (storedKey && isValidApiKey(storedKey)) {
+    const serverUrl = config.serverUrl?.trim()
+      ? normalizeServerUrl(config.serverUrl)
+      : storedKey.startsWith("sk_local_")
+        ? DEFAULT_ELP_URL
+        : DEFAULT_CLOUD_SERVER;
+    return {
+      authenticated: true,
+      source: "config",
+      serverUrl,
+      isElp: isElpUrl(serverUrl),
+    };
+  }
+
+  return { authenticated: false };
+}
+
+export async function detectElpHealth(options?: {
+  url?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const base = normalizeServerUrl(options?.url ?? DEFAULT_ELP_URL);
+  const timeoutMs = options?.timeoutMs ?? ELP_HEALTH_TIMEOUT_MS;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl(`${base}/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function validateSporeKey(
+  baseUrl: string,
+  apiKey: string,
+  options?: {
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<{ modelCount: number }> {
+  const trimmedBase = baseUrl.replace(/\/+$/, "");
+  const timeoutMs = options?.timeoutMs ?? KEY_VALIDATE_TIMEOUT_MS;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  const res = await fetchImpl(`${trimmedBase}/models`, {
+    headers: {
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`Authentication failed (${res.status}) for key ${redactApiKey(apiKey)}.`);
+  }
+  if (!res.ok) {
+    throw new Error(`Endpoint check failed (${res.status}) at ${trimmedBase}/models.`);
+  }
+
+  try {
+    const payload = (await res.json()) as { data?: unknown[] };
+    return { modelCount: Array.isArray(payload.data) ? payload.data.length : 0 };
+  } catch {
+    return { modelCount: 0 };
+  }
+}
+
+export interface TerminalLoginOptions {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+}
+
+export async function runTerminalLogin(options: TerminalLoginOptions = {}): Promise<boolean> {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stderr;
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const write = (line: string) => {
+    output.write(`${line}\n`);
+  };
+
+  const elpHealthy = await detectElpHealth({ fetchImpl });
+
+  write("Sign in to Spore");
+  write("");
+  write(`1) Encrypted Local Proxy (${DEFAULT_ELP_URL}/v1) [${elpHealthy ? "running" : "not detected"}]`);
+  write(`2) Spore Cloud API (${DEFAULT_CLOUD_SERVER}/api/v1)`);
+  write("");
+
+  const rl = createInterface({ input, terminal: false });
+  const queuedLines: string[] = [];
+  const waitingResolvers: Array<(line: string | null) => void> = [];
+  let closed = false;
+
+  rl.on("line", (line) => {
+    const resolver = waitingResolvers.shift();
+    if (resolver) {
+      resolver(line);
+    } else {
+      queuedLines.push(line);
+    }
+  });
+  rl.on("close", () => {
+    closed = true;
+    while (waitingResolvers.length > 0) {
+      waitingResolvers.shift()!(null);
+    }
+  });
+
+  const ask = (prompt: string): Promise<string> => {
+    output.write(prompt);
+    if (queuedLines.length > 0) {
+      return Promise.resolve(queuedLines.shift()!);
+    }
+    if (closed) {
+      return Promise.resolve("");
+    }
+    return new Promise((resolve) => {
+      waitingResolvers.push((line) => resolve(line ?? ""));
+    });
+  };
+
+  try {
+    const defaultChoice = elpHealthy ? "1" : "2";
+    const choiceRaw = (await ask(`Choose connection [1/2] (default ${defaultChoice}): `)).trim();
+    const choice = choiceRaw || defaultChoice;
+
+    if (choice !== "1" && choice !== "2") {
+      write("Invalid selection. Expected 1 or 2.");
+      return false;
+    }
+
+    const useElp = choice === "1";
+    const serverUrl = useElp ? DEFAULT_ELP_URL : DEFAULT_CLOUD_SERVER;
+    const baseUrl = openaiBaseUrl(serverUrl, useElp);
+
+    if (useElp) {
+      write(`Using Encrypted Local Proxy at ${baseUrl}`);
+      write("Paste your local proxy key (starts with sk_local_).");
+    } else {
+      write(`Using Spore Cloud API at ${baseUrl}`);
+      write(`Create or copy an API key at ${SPORE_KEY_DASHBOARD_URL}`);
+    }
+
+    const apiKey = (await ask("API key: ")).trim();
+    if (!apiKey) {
+      write("No API key entered. Login cancelled.");
+      return false;
+    }
+
+    if (useElp && !apiKey.startsWith("sk_local_")) {
+      write(`Expected a local proxy key starting with sk_local_ (got ${redactApiKey(apiKey)}).`);
+      return false;
+    }
+    if (!useElp && !apiKey.startsWith("sk_spore_")) {
+      write(`Expected a Spore Cloud key starting with sk_spore_ (got ${redactApiKey(apiKey)}).`);
+      return false;
+    }
+    if (!isValidApiKey(apiKey)) {
+      write(`Invalid API key format (${redactApiKey(apiKey)}).`);
+      return false;
+    }
+
+    write(`Validating ${redactApiKey(apiKey)} against ${baseUrl}/models...`);
+    const { modelCount } = await validateSporeKey(baseUrl, apiKey, { fetchImpl });
+
+    const savedPath = saveSporeConfigAtomic({ serverUrl, apiKey }, env);
+    write(`Saved credentials (${redactApiKey(apiKey)}) to ${savedPath} (${modelCount} models available).`);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    write(`Login failed: ${msg}`);
+    return false;
+  } finally {
+    rl.close();
+  }
+}
