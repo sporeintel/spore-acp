@@ -49,13 +49,30 @@ export interface SporeAgentOptions {
   createPiSession?: (cwd: string, env: NodeJS.ProcessEnv) => PiSession;
 }
 
+function formatModelLabel(m: PiModelInfo): string {
+  const base = m.name || m.id;
+  const parts = m.id.split(":");
+  if (parts.length < 2) return base;
+  const tier = parts[1];
+  if (!tier || base.toLowerCase().includes(tier.toLowerCase())) return base;
+  const personalIdx = base.indexOf(" (personal)");
+  if (personalIdx !== -1) {
+    return `${base.slice(0, personalIdx)} (${tier} · personal)`;
+  }
+  const communityIdx = base.indexOf(" (community)");
+  if (communityIdx !== -1) {
+    return `${base.slice(0, communityIdx)} (${tier} · community)`;
+  }
+  return `${base} (${tier})`;
+}
+
 function buildConfigOptions(session: ManagedSession): SessionConfigOption[] {
   const options: SessionConfigOption[] = [];
 
   if (session.models.length > 0) {
     const modelChoices: SessionConfigSelectOption[] = session.models.map((m) => ({
       value: m.id,
-      name: m.name || m.id,
+      name: formatModelLabel(m),
     }));
     const currentValue =
       session.currentModelId && modelChoices.some((c) => c.value === session.currentModelId)
@@ -196,7 +213,19 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
     const sporeModels = allModels.filter((m) => m.provider === "spore");
     const models = sporeModels.length > 0 ? sporeModels : allModels;
-    const currentModelId = state.model?.id ?? models[0]?.id ?? "";
+    let currentModelId =
+      state.model?.provider === "spore" && state.model.id
+        ? state.model.id
+        : (models[0]?.id ?? "");
+
+    if (currentModelId && state.model?.id !== currentModelId && sporeModels.length > 0) {
+      const switched = await pi.setModel("spore", currentModelId).catch(() => null);
+      if (switched?.id) {
+        currentModelId = switched.id;
+      }
+      thinkingLevels = await pi.getAvailableThinkingLevels().catch(() => thinkingLevels);
+    }
+
     const currentThinkingLevel = state.thinkingLevel ?? thinkingLevels[0] ?? "";
 
     const sessionId = randomUUID();
@@ -215,6 +244,17 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     return {
       sessionId,
       configOptions: buildConfigOptions(managed),
+      ...(models.length > 0
+        ? {
+            models: {
+              currentModelId,
+              availableModels: models.map((m) => ({
+                modelId: m.id,
+                name: formatModelLabel(m),
+              })),
+            },
+          }
+        : {}),
     };
   });
 

@@ -72,7 +72,7 @@ export class PiRpcSession implements PiSession {
 
     const piEntry = this.options.piEntryPath ?? resolvePiEntryPath();
     const extPath = this.options.piSporeExtensionPath ?? resolvePiSporeExtensionPath();
-    const args = [piEntry, "--mode", "rpc", "-e", extPath, "--provider", "spore"];
+    const args = [piEntry, "--mode", "rpc", "--no-extensions", "-e", extPath];
 
     const child = spawn(process.execPath, args, {
       cwd: this.options.cwd,
