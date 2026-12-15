@@ -7,6 +7,7 @@ import {
   checkAuth,
   DEFAULT_CLOUD_SERVER,
   DEFAULT_ELP_URL,
+  detectElpHealth,
   getConfigPath,
   isElpUrl,
   isValidApiKey,
@@ -16,6 +17,9 @@ import {
   saveSporeConfigAtomic,
   SPORE_KEY_DASHBOARD_URL,
 } from "./auth.js";
+
+const ELP_STARTUP_TIP =
+  'Tip: Run "spore start" or open Spore Node to enable the Encrypted Local Proxy.';
 
 const tempDirs: string[] = [];
 
@@ -160,6 +164,7 @@ describe("auth helpers", () => {
 
     expect(ok).toBe(true);
     expect(captured).toContain("[running]");
+    expect(captured).not.toContain(ELP_STARTUP_TIP);
     expect(captured).not.toContain(rawSecret);
 
     const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as {
@@ -168,5 +173,116 @@ describe("auth helpers", () => {
     };
     expect(saved.serverUrl).toBe(DEFAULT_ELP_URL);
     expect(saved.apiKey).toBe(rawSecret);
+  });
+
+  it("prints a startup tip when the encrypted local proxy is not detected", async () => {
+    const home = makeTempHome();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let captured = "";
+    output.on("data", (chunk) => {
+      captured += chunk.toString();
+    });
+
+    const mockFetch: typeof fetch = async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:18790");
+    };
+
+    input.write("1\n");
+    input.end();
+
+    const ok = await runTerminalLogin({
+      input,
+      output,
+      env: { HOME: home },
+      fetchImpl: mockFetch,
+    });
+
+    expect(ok).toBe(false);
+    expect(captured).toContain("[not detected]");
+    expect(captured).toContain(ELP_STARTUP_TIP);
+  });
+});
+
+describe("detectElpHealth", () => {
+  it("returns true when /health is 200", async () => {
+    const mockFetch: typeof fetch = async (url) => {
+      expect(String(url)).toBe(`${DEFAULT_ELP_URL}/health`);
+      return new Response("ok", { status: 200 });
+    };
+
+    await expect(detectElpHealth({ fetchImpl: mockFetch })).resolves.toBe(true);
+  });
+
+  it("returns true when /health is 404 and /v1/models is 401", async () => {
+    const seen: string[] = [];
+    const mockFetch: typeof fetch = async (url) => {
+      const target = String(url);
+      seen.push(target);
+      if (target === `${DEFAULT_ELP_URL}/health`) {
+        return new Response("missing", { status: 404 });
+      }
+      if (target === `${DEFAULT_ELP_URL}/v1/models`) {
+        return new Response("Missing Authorization bearer token. Use sk_local_ or sk_spore_.", {
+          status: 401,
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    await expect(detectElpHealth({ fetchImpl: mockFetch })).resolves.toBe(true);
+    expect(seen).toEqual([`${DEFAULT_ELP_URL}/health`, `${DEFAULT_ELP_URL}/v1/models`]);
+  });
+
+  it("returns true when /health is 404 and /v1/models is 200", async () => {
+    const mockFetch: typeof fetch = async (url) => {
+      const target = String(url);
+      if (target === `${DEFAULT_ELP_URL}/health`) {
+        return new Response("missing", { status: 404 });
+      }
+      if (target === `${DEFAULT_ELP_URL}/v1/models`) {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    await expect(detectElpHealth({ fetchImpl: mockFetch })).resolves.toBe(true);
+  });
+
+  it("returns false when the proxy connection is refused", async () => {
+    let calls = 0;
+    const mockFetch: typeof fetch = async () => {
+      calls += 1;
+      throw new Error("connect ECONNREFUSED 127.0.0.1:18790");
+    };
+
+    await expect(detectElpHealth({ fetchImpl: mockFetch })).resolves.toBe(false);
+    expect(calls).toBe(1);
+  });
+
+  it("returns false when the health probe times out", async () => {
+    let calls = 0;
+    const mockFetch: typeof fetch = (_url, init) => {
+      calls += 1;
+      return new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error("expected AbortSignal"));
+          return;
+        }
+        const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    await expect(detectElpHealth({ fetchImpl: mockFetch, timeoutMs: 30 })).resolves.toBe(false);
+    expect(calls).toBe(1);
   });
 });
