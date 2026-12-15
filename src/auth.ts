@@ -145,10 +145,22 @@ export async function detectElpHealth(options?: {
   const timeoutMs = options?.timeoutMs ?? ELP_HEALTH_TIMEOUT_MS;
   const fetchImpl = options?.fetchImpl ?? fetch;
   try {
-    const res = await fetchImpl(`${base}/health`, {
+    const health = await fetchImpl(`${base}/health`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
-    return res.ok;
+    if (health.ok) return true;
+    // spore CLI 0.7.9 and earlier do not expose /health.
+    if (health.status !== 404) return false;
+  } catch {
+    return false;
+  }
+
+  try {
+    const models = await fetchImpl(`${base}/v1/models`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    // A live ELP rejects missing auth with 401: "Missing Authorization bearer token. Use sk_local_ or sk_spore_."
+    return models.ok || models.status === 401;
   } catch {
     return false;
   }
@@ -211,6 +223,9 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
   write("");
   write(`1) Encrypted Local Proxy (${DEFAULT_ELP_URL}/v1) [${elpHealthy ? "running" : "not detected"}]`);
   write(`2) Spore Cloud API (${DEFAULT_CLOUD_SERVER}/api/v1)`);
+  if (!elpHealthy) {
+    write('Tip: Run "spore start" or open Spore Node to enable the Encrypted Local Proxy.');
+  }
   write("");
 
   const rl = createInterface({ input, terminal: false });
