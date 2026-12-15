@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { loginViaBrowser, resolveAppUrl, type BrowserLoginOptions } from "./browser-auth.js";
 
 export const DEFAULT_CLOUD_SERVER = "https://api.sporeintel.com";
 export const DEFAULT_ELP_URL = "http://127.0.0.1:18790";
@@ -205,6 +206,8 @@ export interface TerminalLoginOptions {
   output?: NodeJS.WritableStream;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  browserLogin?: (options?: BrowserLoginOptions) => Promise<string>;
+  signal?: AbortSignal;
 }
 
 export async function runTerminalLogin(options: TerminalLoginOptions = {}): Promise<boolean> {
@@ -275,15 +278,48 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
     const serverUrl = useElp ? DEFAULT_ELP_URL : DEFAULT_CLOUD_SERVER;
     const baseUrl = openaiBaseUrl(serverUrl, useElp);
 
+    let apiKey = "";
     if (useElp) {
       write(`Using Encrypted Local Proxy at ${baseUrl}`);
+      write(
+        `Find your local proxy key in Spore Node -> Encrypted Local Proxy (or run "spore proxy key"), or use a Spore API key from ${SPORE_KEY_DASHBOARD_URL}.`,
+      );
       write("Paste your local proxy key (starts with sk_local_).");
+      apiKey = (await ask("API key: ")).trim();
     } else {
+      const appUrl = resolveAppUrl(undefined, env);
       write(`Using Spore Cloud API at ${baseUrl}`);
-      write(`Create or copy an API key at ${SPORE_KEY_DASHBOARD_URL}`);
+      write(`a) Sign in via browser (opens ${appUrl}/auth/cli) (default)`);
+      write(`b) Paste an existing API key from ${SPORE_KEY_DASHBOARD_URL}`);
+      const methodRaw = (await ask("Choose sign-in method [a/b] (default a): ")).trim().toLowerCase();
+      const method = methodRaw || "a";
+      if (method !== "a" && method !== "b") {
+        write("Invalid selection. Expected a or b.");
+        return false;
+      }
+      if (method === "b") {
+        apiKey = (await ask("API key: ")).trim();
+      } else {
+        try {
+          const browserLogin = options.browserLogin ?? loginViaBrowser;
+          apiKey = (
+            await browserLogin({
+              appUrl,
+              env,
+              log: write,
+              signal: options.signal,
+            })
+          ).trim();
+        } catch (err) {
+          write(err instanceof Error ? err.message : String(err));
+          apiKey = "";
+        }
+        if (!apiKey) {
+          write(`Paste an existing API key from ${SPORE_KEY_DASHBOARD_URL}`);
+          apiKey = (await ask("API key: ")).trim();
+        }
+      }
     }
-
-    const apiKey = (await ask("API key: ")).trim();
     if (!apiKey) {
       write("No API key entered. Login cancelled.");
       return false;

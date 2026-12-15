@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { BrowserLoginError } from "./browser-auth.js";
 import {
   checkAuth,
   DEFAULT_CLOUD_SERVER,
@@ -105,7 +106,7 @@ describe("auth helpers", () => {
       return new Response("not found", { status: 404 });
     };
 
-    input.write(`2\n${rawSecret}\n`);
+    input.write(`2\nb\n${rawSecret}\n`);
     input.end();
 
     const ok = await runTerminalLogin({
@@ -116,7 +117,8 @@ describe("auth helpers", () => {
     });
 
     expect(ok).toBe(true);
-    expect(captured).toContain(SPORE_KEY_DASHBOARD_URL);
+    expect(captured).toContain("https://app.sporeintel.com/auth/cli");
+    expect(captured).toContain(`b) Paste an existing API key from ${SPORE_KEY_DASHBOARD_URL}`);
     expect(captured).toContain("sk_spore_****");
     expect(captured).not.toContain(rawSecret);
 
@@ -165,6 +167,9 @@ describe("auth helpers", () => {
     expect(ok).toBe(true);
     expect(captured).toContain("[running]");
     expect(captured).not.toContain(ELP_STARTUP_TIP);
+    expect(captured).toContain(
+      `Find your local proxy key in Spore Node -> Encrypted Local Proxy (or run "spore proxy key"), or use a Spore API key from ${SPORE_KEY_DASHBOARD_URL}.`,
+    );
     expect(captured).not.toContain(rawSecret);
 
     const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as {
@@ -201,6 +206,88 @@ describe("auth helpers", () => {
     expect(ok).toBe(false);
     expect(captured).toContain("[not detected]");
     expect(captured).toContain(ELP_STARTUP_TIP);
+  });
+
+  it("saves a key returned by browser sign-in without asking for a paste", async () => {
+    const home = makeTempHome();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let captured = "";
+    output.on("data", (chunk) => {
+      captured += chunk.toString();
+    });
+
+    const rawSecret = "sk_spore_from_browser_42";
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/health")) return new Response("down", { status: 503 });
+      if (u === `${DEFAULT_CLOUD_SERVER}/api/v1/models`) {
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${rawSecret}`);
+        return new Response(JSON.stringify({ data: [{ id: "qwen3-coder-30b:64k" }] }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    input.write("2\n\n");
+    input.end();
+
+    const ok = await runTerminalLogin({
+      input,
+      output,
+      env: { HOME: home },
+      fetchImpl: mockFetch,
+      browserLogin: async ({ log } = {}) => {
+        log?.("https://app.sporeintel.com/auth/cli?port=54321&state=abc&client=Spore%20ACP");
+        return rawSecret;
+      },
+    });
+
+    expect(ok).toBe(true);
+    expect(captured).toContain("https://app.sporeintel.com/auth/cli?port=54321&state=abc&client=Spore%20ACP");
+    expect(captured).not.toContain("API key:");
+    expect(captured).not.toContain(rawSecret);
+    const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as { apiKey: string };
+    expect(saved.apiKey).toBe(rawSecret);
+  });
+
+  it("falls back to pasting a key when browser sign-in times out", async () => {
+    const home = makeTempHome();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let captured = "";
+    output.on("data", (chunk) => {
+      captured += chunk.toString();
+    });
+
+    const rawSecret = "sk_spore_pasted_after_timeout";
+    const mockFetch: typeof fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/health")) return new Response("down", { status: 503 });
+      if (u === `${DEFAULT_CLOUD_SERVER}/api/v1/models`) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    input.write(`2\na\n${rawSecret}\n`);
+    input.end();
+
+    const ok = await runTerminalLogin({
+      input,
+      output,
+      env: { HOME: home },
+      fetchImpl: mockFetch,
+      browserLogin: async () => {
+        throw new BrowserLoginError("Browser sign-in timed out after 180s.", "timeout");
+      },
+    });
+
+    expect(ok).toBe(true);
+    expect(captured).toContain("Browser sign-in timed out after 180s.");
+    expect(captured).toContain(`Paste an existing API key from ${SPORE_KEY_DASHBOARD_URL}`);
+    expect(captured).not.toContain(rawSecret);
+    const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as { apiKey: string };
+    expect(saved.apiKey).toBe(rawSecret);
   });
 });
 
