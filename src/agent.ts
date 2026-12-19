@@ -3,12 +3,19 @@ import {
   agent,
   type AgentApp,
   type AuthMethod,
+  type McpServer,
   PROTOCOL_VERSION,
   RequestError,
   type SessionConfigOption,
   type SessionConfigSelectOption,
 } from "@agentclientprotocol/sdk";
 import { type AuthCheckResult, checkAuth } from "./auth.js";
+import {
+  fingerprintMcpServers,
+  type PiMcpServerEntry,
+  resolveDefaultMcpExposure,
+  translateAcpMcpServers,
+} from "./mcp-config.js";
 import {
   type PiModelInfo,
   PiRpcSession,
@@ -46,6 +53,7 @@ interface ManagedSession {
   id: string;
   cwd: string;
   sessionFile: string;
+  mcpServersFingerprint: string;
   pi: PiSession;
   models: PiModelInfo[];
   currentModelId: string;
@@ -59,6 +67,7 @@ interface ManagedSession {
 export interface CreatePiSessionContext {
   sessionId: string;
   sessionFile: string;
+  mcpServers: PiMcpServerEntry[];
 }
 
 export interface SporeAgentOptions {
@@ -183,7 +192,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   const createPiSession =
     options.createPiSession ??
     ((cwd, sessionEnv, context) =>
-      new PiRpcSession({ cwd, env: sessionEnv, sessionFile: context.sessionFile }));
+      new PiRpcSession({
+        cwd,
+        env: sessionEnv,
+        sessionFile: context.sessionFile,
+        mcpServers: context.mcpServers,
+      }));
 
   const sessions = new Map<string, ManagedSession>();
   const pendingLoads = new Map<string, Promise<ManagedSession>>();
@@ -207,10 +221,21 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     await Promise.allSettled(active.map((s) => s.pi.stop()));
   };
 
+  const translateSessionMcpServers = (
+    mcpServers: readonly McpServer[] | undefined,
+  ): PiMcpServerEntry[] =>
+    translateAcpMcpServers(mcpServers, {
+      defaultExposure: resolveDefaultMcpExposure(env),
+      warn: (msg) => {
+        process.stderr.write(`[spore-acp] ${msg}\n`);
+      },
+    });
+
   const startManagedSession = async (params: {
     sessionId: string;
     cwd: string;
     sessionFile: string;
+    mcpServers: PiMcpServerEntry[];
     preferredModelId?: string;
     preferredThinkingLevel?: string;
     createdAt?: string;
@@ -218,6 +243,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     const pi = createPiSession(params.cwd, env, {
       sessionId: params.sessionId,
       sessionFile: params.sessionFile,
+      mcpServers: params.mcpServers,
     });
     await pi.start();
 
@@ -277,6 +303,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       id: params.sessionId,
       cwd: params.cwd,
       sessionFile: params.sessionFile,
+      mcpServersFingerprint: fingerprintMcpServers(params.mcpServers),
       pi,
       models,
       currentModelId,
@@ -311,6 +338,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   const loadOrResumeSession = async (
     sessionId: string,
     requestedCwd: string,
+    rawMcpServers: readonly McpServer[] | undefined,
   ): Promise<ManagedSession> => {
     ensureAuthenticated();
 
@@ -318,10 +346,26 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       throw RequestError.invalidParams({ sessionId }, "Invalid sessionId.");
     }
 
+    const translatedMcpServers =
+      rawMcpServers !== undefined ? translateSessionMcpServers(rawMcpServers) : undefined;
+
     const existing = sessions.get(sessionId);
     if (existing && !existing.exited) {
-      sessionStore.update(sessionId, { updatedAt: new Date().toISOString() });
-      return existing;
+      const mcpServersUnchanged =
+        translatedMcpServers === undefined ||
+        fingerprintMcpServers(translatedMcpServers) === existing.mcpServersFingerprint;
+      if (mcpServersUnchanged) {
+        sessionStore.update(sessionId, { updatedAt: new Date().toISOString() });
+        return existing;
+      }
+
+      if (existing.activeTurn) {
+        existing.activeTurn.cancelled = true;
+        await existing.pi.abort().catch(() => {});
+      }
+      sessions.delete(sessionId);
+      existing.unsubscribeExit();
+      await existing.pi.stop().catch(() => {});
     }
     if (existing?.exited) {
       existing.unsubscribeExit();
@@ -342,6 +386,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       sessionId: persisted.sessionId,
       cwd: requestedCwd || persisted.cwd,
       sessionFile: persisted.sessionFile,
+      mcpServers: translatedMcpServers ?? [],
       preferredModelId: persisted.modelId,
       preferredThinkingLevel: persisted.thinkingLevel,
       createdAt: persisted.createdAt,
@@ -371,6 +416,10 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       },
       agentCapabilities: {
         loadSession: true,
+        mcpCapabilities: {
+          http: true,
+          sse: false,
+        },
         promptCapabilities: {
           image: true,
           embeddedContext: true,
@@ -395,10 +444,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
     const sessionId = randomUUID();
     const sessionFile = sessionStore.ensureSessionFile(sessionId);
+    const mcpServers = translateSessionMcpServers(params.mcpServers);
     const managed = await startManagedSession({
       sessionId,
       cwd: params.cwd,
       sessionFile,
+      mcpServers,
     });
 
     return {
@@ -408,7 +459,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/load", async ({ params, client }) => {
-    const managed = await loadOrResumeSession(params.sessionId, params.cwd);
+    const managed = await loadOrResumeSession(params.sessionId, params.cwd, params.mcpServers);
 
     let messages: PiSessionMessage[] = [];
     try {
@@ -432,7 +483,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/resume", async ({ params }) => {
-    const managed = await loadOrResumeSession(params.sessionId, params.cwd);
+    const managed = await loadOrResumeSession(params.sessionId, params.cwd, params.mcpServers);
     return buildSessionStatePayload(managed);
   });
 

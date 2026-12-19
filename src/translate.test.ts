@@ -167,4 +167,140 @@ describe("prompt and event translation", () => {
       },
     ]);
   });
+
+  it("translates tool_search and mcp__<server>__<tool> lifecycle and replay events", () => {
+    expect(
+      translatePiEventToAcpUpdates({
+        type: "tool_execution_start",
+        toolCallId: "tc_search",
+        toolName: "tool_search",
+        args: { query: "slack messages" },
+      }),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_search",
+        name: "tool_search",
+        title: "tool_search slack messages",
+        kind: "search",
+        status: "in_progress",
+        rawInput: { query: "slack messages" },
+      },
+    ]);
+
+    expect(
+      translatePiEventToAcpUpdates({
+        type: "tool_execution_start",
+        toolCallId: "tc_mcp_1",
+        toolName: "mcp__adj_slack__search_messages",
+        args: { query: "deploy" },
+      }),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_mcp_1",
+        name: "mcp__adj_slack__search_messages",
+        title: "mcp__adj_slack__search_messages deploy",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { query: "deploy" },
+      },
+    ]);
+
+    expect(
+      translatePiEventToAcpUpdates({
+        type: "tool_execution_update",
+        toolCallId: "tc_mcp_1",
+        toolName: "mcp__adj_slack__search_messages",
+        partialResult: { content: [{ type: "text", text: "Progress 1/2" }] },
+      }),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_mcp_1",
+        status: "in_progress",
+        content: [{ type: "content", content: { type: "text", text: "Progress 1/2" } }],
+        rawOutput: { content: [{ type: "text", text: "Progress 1/2" }] },
+      },
+    ]);
+
+    expect(
+      translatePiEventToAcpUpdates({
+        type: "tool_execution_end",
+        toolCallId: "tc_mcp_1",
+        toolName: "mcp__adj_slack__search_messages",
+        result: { content: [{ type: "text", text: "Found 2 messages" }], details: { server: "adj-slack" } },
+        isError: false,
+      }),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_mcp_1",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "Found 2 messages" } }],
+        rawOutput: {
+          content: [{ type: "text", text: "Found 2 messages" }],
+          details: { server: "adj-slack" },
+        },
+      },
+    ]);
+
+    expect(
+      translatePiEventToAcpUpdates({
+        type: "tool_execution_end",
+        toolCallId: "tc_mcp_err",
+        toolName: "mcp__adj_slack__post_message",
+        result: { content: [{ type: "text", text: "channel_not_found" }], isError: true },
+        isError: false,
+      }),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_mcp_err",
+        status: "failed",
+        content: [{ type: "content", content: { type: "text", text: "channel_not_found" } }],
+        rawOutput: { content: [{ type: "text", text: "channel_not_found" }], isError: true },
+      },
+    ]);
+
+    expect(
+      translatePiMessagesToAcpReplayUpdates([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "tc_mcp_replay",
+              name: "mcp__adj_slack__list_channels",
+              arguments: { limit: 10 },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "tc_mcp_replay",
+          toolName: "mcp__adj_slack__list_channels",
+          content: [{ type: "text", text: "#general" }],
+          isError: false,
+        },
+      ]),
+    ).toEqual([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_mcp_replay",
+        name: "mcp__adj_slack__list_channels",
+        title: "mcp__adj_slack__list_channels",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { limit: 10 },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_mcp_replay",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "#general" } }],
+        rawOutput: { content: [{ type: "text", text: "#general" }] },
+      },
+    ]);
+  });
 });

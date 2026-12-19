@@ -1,7 +1,14 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import {
+  cleanupMcpServersFile,
+  MCP_SERVERS_FILE_ENV_VAR,
+  type PiMcpServerEntry,
+  writeMcpServersFile,
+} from "./mcp-config.js";
 import type { PiImageContent } from "./translate.js";
 
 export interface PiModelInfo {
@@ -76,12 +83,15 @@ export interface PiRpcSessionOptions {
   env?: NodeJS.ProcessEnv;
   piEntryPath?: string;
   piSporeExtensionPath?: string;
+  mcpServers?: PiMcpServerEntry[];
+  mcpExtensionPath?: string;
 }
 
 export function buildPiRpcArgs(options: {
   piEntry: string;
   extPath: string;
   sessionFile?: string;
+  mcpExtensionPath?: string;
 }): string[] {
   return [
     options.piEntry,
@@ -91,6 +101,7 @@ export function buildPiRpcArgs(options: {
     "--no-extensions",
     "-e",
     options.extPath,
+    ...(options.mcpExtensionPath ? ["-e", options.mcpExtensionPath] : []),
   ];
 }
 
@@ -133,6 +144,19 @@ export function resolvePiSporeExtensionPath(): string {
   return fileURLToPath(import.meta.resolve("pi-spore/extensions/spore.ts"));
 }
 
+export function resolveMcpExtensionPath(): string {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const jsPath = join(dir, "mcp-extension.js");
+  if (existsSync(jsPath)) {
+    return jsPath;
+  }
+  const tsPath = join(dir, "mcp-extension.ts");
+  if (existsSync(tsPath)) {
+    return tsPath;
+  }
+  return jsPath;
+}
+
 interface PendingRpcRequest {
   resolve: (data: unknown) => void;
   reject: (error: Error) => void;
@@ -147,6 +171,7 @@ export class PiRpcSession implements PiSession {
   private nextId = 0;
   private stderrBuffer = "";
   private exitError: Error | null = null;
+  private mcpServersFile: string | null = null;
 
   constructor(options: PiRpcSessionOptions) {
     this.options = options;
@@ -157,17 +182,38 @@ export class PiRpcSession implements PiSession {
 
     const piEntry = this.options.piEntryPath ?? resolvePiEntryPath();
     const extPath = this.options.piSporeExtensionPath ?? resolvePiSporeExtensionPath();
+    const hasMcpServers = Boolean(this.options.mcpServers && this.options.mcpServers.length > 0);
+    let mcpExtensionPath: string | undefined;
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
+
+    if (hasMcpServers && this.options.mcpServers) {
+      this.mcpServersFile = writeMcpServersFile(this.options.mcpServers, {
+        dir: this.options.sessionFile ? dirname(this.options.sessionFile) : undefined,
+      });
+      mcpExtensionPath = this.options.mcpExtensionPath ?? resolveMcpExtensionPath();
+      childEnv[MCP_SERVERS_FILE_ENV_VAR] = this.mcpServersFile;
+    } else {
+      delete childEnv[MCP_SERVERS_FILE_ENV_VAR];
+    }
+
     const args = buildPiRpcArgs({
       piEntry,
       extPath,
       sessionFile: this.options.sessionFile,
+      mcpExtensionPath,
     });
 
-    const child = spawn(process.execPath, args, {
-      cwd: this.options.cwd,
-      env: { ...process.env, ...this.options.env },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(process.execPath, args, {
+        cwd: this.options.cwd,
+        env: childEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      this.cleanupMcpFile();
+      throw err;
+    }
     this.child = child;
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
@@ -182,6 +228,7 @@ export class PiRpcSession implements PiSession {
     child.once("error", (err) => {
       const wrapped = new Error(`Pi RPC process error: ${err.message}`);
       this.exitError = wrapped;
+      this.cleanupMcpFile();
       this.rejectAllPending(wrapped);
       this.emit({ type: "process_exit", error: wrapped.message });
     });
@@ -191,6 +238,7 @@ export class PiRpcSession implements PiSession {
       const reason = signal ? `signal ${signal}` : `code ${code ?? 0}`;
       const wrapped = new Error(`Pi RPC process exited (${reason})`);
       this.exitError = wrapped;
+      this.cleanupMcpFile();
       this.rejectAllPending(wrapped);
       this.emit({ type: "process_exit", code, signal });
     });
@@ -204,13 +252,17 @@ export class PiRpcSession implements PiSession {
 
     await new Promise((resolve) => setTimeout(resolve, 50));
     if (child.exitCode !== null) {
+      this.cleanupMcpFile();
       throw this.exitError ?? new Error(`Pi RPC process exited early with code ${child.exitCode}.`);
     }
   }
 
   async stop(): Promise<void> {
+    this.cleanupMcpFile();
     const child = this.child;
-    if (!child) return;
+    if (!child) {
+      return;
+    }
     this.child = null;
 
     this.rl?.close();
@@ -335,6 +387,22 @@ export class PiRpcSession implements PiSession {
     }
 
     if (msg.type === "extension_ui_request" && typeof msg.id === "string") {
+      const method = typeof msg.method === "string" ? msg.method : "";
+      if (method === "notify") {
+        if (typeof msg.message === "string" && msg.message.trim()) {
+          const level = typeof msg.notifyType === "string" ? msg.notifyType : "info";
+          process.stderr.write(`[pi:${level}] ${msg.message}\n`);
+        }
+        return;
+      }
+      if (
+        method === "setStatus" ||
+        method === "setWidget" ||
+        method === "setTitle" ||
+        method === "set_editor_text"
+      ) {
+        return;
+      }
       this.writeRaw({ type: "extension_ui_response", id: msg.id, cancelled: true });
       return;
     }
@@ -364,5 +432,12 @@ export class PiRpcSession implements PiSession {
       pending.reject(error);
     }
     this.pending.clear();
+  }
+
+  private cleanupMcpFile(): void {
+    if (!this.mcpServersFile) return;
+    const filePath = this.mcpServersFile;
+    this.mcpServersFile = null;
+    cleanupMcpServersFile(filePath);
   }
 }
