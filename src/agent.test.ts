@@ -10,7 +10,7 @@ import {
   formatModelLabel,
   TERMINAL_AUTH_METHOD_ID,
 } from "./agent.js";
-import { DAEMON_TOKEN_FILENAME, DEFAULT_DIRECT_URL } from "./auth.js";
+import { DAEMON_TOKEN_FILENAME, DEFAULT_DIRECT_URL, saveSporeConfigAtomic } from "./auth.js";
 import type { PiMcpServerEntry } from "./mcp-config.js";
 import {
   buildPiRpcArgs,
@@ -783,6 +783,27 @@ describe("Spore ACP agent", () => {
     expect(
       formatModelLabel({
         provider: "spore",
+        id: "qwen4-35b-a3b:128k",
+        name: "Qwen4 35B A3B (local)",
+      }),
+    ).toBe("Qwen4 35B A3B (128k · local)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "local:my-gguf:32k",
+        name: "My GGUF (local)",
+      }),
+    ).toBe("My GGUF (32k · local)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "qwen4-35b-a3b:128k",
+        name: "Qwen4 35B A3B 128k (local)",
+      }),
+    ).toBe("Qwen4 35B A3B 128k (local)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
         id: "my-local-gguf",
         name: "My Local GGUF",
       }),
@@ -981,11 +1002,50 @@ describe("Spore ACP agent", () => {
 
         const created = await ctx.request("session/new", { cwd: tempHome, mcpServers: [] });
         expect(receivedEnv?.SPORE_SERVER_URL).toBe(DEFAULT_DIRECT_URL);
+        expect(receivedEnv?.SPORE_DAEMON_URL).toBe(DEFAULT_DIRECT_URL);
+        expect(receivedEnv?.SPORE_DIRECT_GATEWAY).toBe("1");
         expect(receivedEnv?.SPORE_API_KEY).toBe(daemonToken);
         // Caller env is never mutated and daemon_token is never persisted in session metadata.
         expect(env.SPORE_API_KEY).toBeUndefined();
+        expect(env.SPORE_DIRECT_GATEWAY).toBeUndefined();
+        expect(env.SPORE_DAEMON_URL).toBeUndefined();
         const rawMeta = readFileSync(join(sessionDir, `${created.sessionId}.json`), "utf8");
         expect(rawMeta).not.toContain(daemonToken);
+      });
+
+    // Case 3: Custom loopback DirectGateway port saved in spore.json signals SPORE_DIRECT_GATEWAY=1 + SPORE_DAEMON_URL.
+    const customPortUrl = "http://127.0.0.1:28791";
+    saveSporeConfigAtomic({ serverUrl: customPortUrl }, env);
+    let customReceivedEnv: NodeJS.ProcessEnv | undefined;
+    const customPortAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async (url) => {
+        expect(String(url)).toBe(`${customPortUrl}/healthz`);
+        return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      createPiSession: (_cwd, sessionEnv, ctx) => {
+        customReceivedEnv = sessionEnv;
+        return new MockPiSession({ sessionFile: ctx.sessionFile });
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(customPortAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        await ctx.request("session/new", { cwd: tempHome, mcpServers: [] });
+        expect(customReceivedEnv?.SPORE_SERVER_URL).toBe(customPortUrl);
+        expect(customReceivedEnv?.SPORE_DAEMON_URL).toBe(customPortUrl);
+        expect(customReceivedEnv?.SPORE_DIRECT_GATEWAY).toBe("1");
+        expect(customReceivedEnv?.SPORE_API_KEY).toBe(daemonToken);
       });
   });
 });

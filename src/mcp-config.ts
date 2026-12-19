@@ -37,6 +37,14 @@ export interface McpServersFilePayload {
 }
 
 const VALID_EXPOSURES = new Set<PiMcpExposure>(["direct", "deferred", "codemode"]);
+const activeMcpServersFiles = new Set<string>();
+let mcpExitCleanupRegistered = false;
+
+function ensureMcpExitCleanup(): void {
+  if (mcpExitCleanupRegistered) return;
+  mcpExitCleanupRegistered = true;
+  process.on("exit", cleanupAllMcpServersFiles);
+}
 
 export function resolveDefaultMcpExposure(env: NodeJS.ProcessEnv = process.env): PiMcpExposure {
   const configured = env[MCP_EXPOSURE_ENV_VAR]?.trim().toLowerCase();
@@ -236,6 +244,8 @@ export function writeMcpServersFile(
     mode: 0o600,
     flag: "wx",
   });
+  activeMcpServersFiles.add(filePath);
+  ensureMcpExitCleanup();
   try {
     chmodSync(filePath, 0o600);
   } catch {
@@ -267,9 +277,16 @@ export function readMcpServersFile(filePath: string): PiMcpServerEntry[] {
 
 export function cleanupMcpServersFile(filePath: string | null | undefined): void {
   if (!filePath) return;
+  activeMcpServersFiles.delete(filePath);
   try {
     unlinkSync(filePath);
   } catch {
     // Best-effort cleanup.
+  }
+}
+
+export function cleanupAllMcpServersFiles(): void {
+  for (const filePath of [...activeMcpServersFiles]) {
+    cleanupMcpServersFile(filePath);
   }
 }

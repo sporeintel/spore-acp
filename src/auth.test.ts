@@ -17,6 +17,7 @@ import {
   getDaemonTokenPath,
   isDirectGatewayUrl,
   isElpUrl,
+  isLoopbackUrl,
   isValidApiKey,
   openaiBaseUrl,
   readLocalDaemonToken,
@@ -69,6 +70,14 @@ describe("auth helpers", () => {
     expect(isDirectGatewayUrl("http://127.0.0.1:18790")).toBe(false);
     expect(isDirectGatewayUrl("https://api.sporeintel.com")).toBe(false);
 
+    expect(isLoopbackUrl("http://127.0.0.1:28791")).toBe(true);
+    expect(isLoopbackUrl("http://localhost:28791/v1")).toBe(true);
+    expect(isLoopbackUrl("http://[::1]:28791")).toBe(true);
+    expect(isLoopbackUrl("https://127.0.0.1:28791")).toBe(true);
+    expect(isLoopbackUrl("https://api.sporeintel.com")).toBe(false);
+    expect(isLoopbackUrl("file://localhost/tmp")).toBe(false);
+    expect(isLoopbackUrl("not-a-url")).toBe(false);
+
     expect(openaiBaseUrl("http://127.0.0.1:18790")).toBe("http://127.0.0.1:18790/v1");
     expect(openaiBaseUrl("http://127.0.0.1:18791")).toBe("http://127.0.0.1:18791/v1");
     expect(openaiBaseUrl("https://api.sporeintel.com")).toBe("https://api.sporeintel.com/api/v1");
@@ -84,22 +93,124 @@ describe("auth helpers", () => {
     expect(getDaemonTokenPath({ HOME: "/home/alice", XDG_CONFIG_HOME: "/xdg/cfg" }, "linux")).toBe(
       join("/xdg/cfg", "spore", DAEMON_TOKEN_FILENAME),
     );
+    expect(
+      getDaemonTokenPath({ HOME: "/home/alice", XDG_CONFIG_HOME: "relative/cfg" }, "linux"),
+    ).toBe(join("/home/alice", ".config", "spore", DAEMON_TOKEN_FILENAME));
+    expect(
+      getDaemonTokenPath({ HOME: "/home/alice", XDG_CONFIG_HOME: "./cfg" }, "linux"),
+    ).toBe(join("/home/alice", ".config", "spore", DAEMON_TOKEN_FILENAME));
     expect(getDaemonTokenPath({ HOME: "/home/alice" }, "linux")).toBe(
       join("/home/alice", ".config", "spore", DAEMON_TOKEN_FILENAME),
     );
     expect(getDaemonTokenPath({ APPDATA: "/Users/alice/AppData/Roaming", HOME: "/ignored" }, "win32")).toBe(
       join("/Users/alice/AppData/Roaming", "spore", DAEMON_TOKEN_FILENAME),
     );
+    expect(
+      getDaemonTokenPath({ USERPROFILE: "/Users/alice", HOME: "/msys/alice" }, "win32"),
+    ).toBe(join("/Users/alice", "AppData", "Roaming", "spore", DAEMON_TOKEN_FILENAME));
 
     const dataDir = makeTempHome();
     expect(readLocalDaemonToken({ SPORE_DATA_DIR: dataDir })).toBeNull();
+    expect(
+      readLocalDaemonToken({ SPORE_DATA_DIR: dataDir, SPORE_DIRECT_TOKEN: "  spore_daemon_env_123  " }),
+    ).toBe("spore_daemon_env_123");
 
     const tokenFile = join(dataDir, DAEMON_TOKEN_FILENAME);
     writeFileSync(tokenFile, "   \n", "utf8");
     expect(readLocalDaemonToken({ SPORE_DATA_DIR: dataDir })).toBeNull();
+    expect(
+      readLocalDaemonToken({ SPORE_DATA_DIR: dataDir, SPORE_DIRECT_TOKEN: "spore_daemon_env_fallback" }),
+    ).toBe("spore_daemon_env_fallback");
 
     writeFileSync(tokenFile, "  spore_daemon_abc123  \n", "utf8");
     expect(readLocalDaemonToken({ SPORE_DATA_DIR: dataDir })).toBe("spore_daemon_abc123");
+    expect(
+      readLocalDaemonToken({ SPORE_DATA_DIR: dataDir, SPORE_DIRECT_TOKEN: "spore_daemon_env_ignored" }),
+    ).toBe("spore_daemon_abc123");
+  });
+
+  it("authenticates via SPORE_DIRECT_TOKEN env fallback when no daemon_token file exists", async () => {
+    const home = makeTempHome();
+    const emptyDataDir = join(home, "empty-data");
+    mkdirSync(emptyDataDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      HOME: home,
+      SPORE_DATA_DIR: emptyDataDir,
+      SPORE_DIRECT_TOKEN: "spore_daemon_from_env",
+    };
+
+    const healthyFetch: typeof fetch = async (url) => {
+      expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const result = await checkAuthAsync(env, { fetchImpl: healthyFetch });
+    expect(result).toEqual({
+      authenticated: true,
+      source: "desktop-daemon",
+      serverUrl: DEFAULT_DIRECT_URL,
+      isElp: false,
+      isDirectGateway: true,
+    });
+  });
+
+  it("honors custom loopback DirectGateway serverUrl saved in spore.json on restart", async () => {
+    const home = makeTempHome();
+    const dataDir = join(home, "daemon-data");
+    mkdirSync(dataDir, { recursive: true });
+    const customDirectUrl = "http://127.0.0.1:28791";
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_custom_port\n", "utf8");
+    const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
+
+    // Simulate --login Option 1 saving custom loopback serverUrl without apiKey.
+    saveSporeConfigAtomic({ serverUrl: customDirectUrl }, env);
+
+    const probedUrls: string[] = [];
+    const customHealthyFetch: typeof fetch = async (url) => {
+      const target = String(url);
+      probedUrls.push(target);
+      if (target === `${customDirectUrl}/healthz`) {
+        return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("down", { status: 503 });
+    };
+
+    const fromSavedCustom = await checkAuthAsync(env, { fetchImpl: customHealthyFetch });
+    expect(fromSavedCustom).toEqual({
+      authenticated: true,
+      source: "desktop-daemon",
+      serverUrl: customDirectUrl,
+      isElp: false,
+      isDirectGateway: true,
+    });
+    expect(probedUrls).toEqual([`${customDirectUrl}/healthz`]);
+
+    // SPORE_DAEMON_URL overrides saved config.serverUrl.
+    const overrideUrl = "http://127.0.0.1:28792";
+    const overrideFetch: typeof fetch = async (url) => {
+      expect(String(url)).toBe(`${overrideUrl}/healthz`);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const fromEnvOverride = await checkAuthAsync(
+      { ...env, SPORE_DAEMON_URL: overrideUrl },
+      { fetchImpl: overrideFetch },
+    );
+    expect(fromEnvOverride.serverUrl).toBe(overrideUrl);
+
+    // Non-loopback or ELP serverUrl in spore.json (without apiKey) falls back to DEFAULT_DIRECT_URL.
+    for (const ignoredUrl of [DEFAULT_CLOUD_SERVER, DEFAULT_ELP_URL]) {
+      saveSporeConfigAtomic({ serverUrl: ignoredUrl }, env);
+      const fallbackFetch: typeof fetch = async (url) => {
+        expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      };
+      const result = await checkAuthAsync(env, { fetchImpl: fallbackFetch });
+      expect(result.authenticated).toBe(true);
+      expect(result.serverUrl).toBe(DEFAULT_DIRECT_URL);
+    }
   });
 
   it("supports zero-login DirectGateway auto-auth when healthy and rejects stale daemon_token files", async () => {

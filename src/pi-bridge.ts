@@ -162,6 +162,24 @@ interface PendingRpcRequest {
   reject: (error: Error) => void;
 }
 
+const activePiRpcSessions = new Set<PiRpcSession>();
+let piSessionExitHookRegistered = false;
+
+function ensurePiSessionExitHook(): void {
+  if (piSessionExitHookRegistered) return;
+  piSessionExitHookRegistered = true;
+  process.on("exit", () => {
+    for (const session of [...activePiRpcSessions]) {
+      session.cleanupSyncOnExit();
+    }
+  });
+}
+
+export async function stopAllPiRpcSessions(): Promise<void> {
+  const sessions = [...activePiRpcSessions];
+  await Promise.allSettled(sessions.map((session) => session.stop()));
+}
+
 export class PiRpcSession implements PiSession {
   private readonly options: PiRpcSessionOptions;
   private child: ChildProcess | null = null;
@@ -215,6 +233,8 @@ export class PiRpcSession implements PiSession {
       throw err;
     }
     this.child = child;
+    activePiRpcSessions.add(this);
+    ensurePiSessionExitHook();
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
       const text = chunk.toString();
@@ -228,6 +248,7 @@ export class PiRpcSession implements PiSession {
     child.once("error", (err) => {
       const wrapped = new Error(`Pi RPC process error: ${err.message}`);
       this.exitError = wrapped;
+      activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
       this.rejectAllPending(wrapped);
       this.emit({ type: "process_exit", error: wrapped.message });
@@ -238,6 +259,7 @@ export class PiRpcSession implements PiSession {
       const reason = signal ? `signal ${signal}` : `code ${code ?? 0}`;
       const wrapped = new Error(`Pi RPC process exited (${reason})`);
       this.exitError = wrapped;
+      activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
       this.rejectAllPending(wrapped);
       this.emit({ type: "process_exit", code, signal });
@@ -252,12 +274,14 @@ export class PiRpcSession implements PiSession {
 
     await new Promise((resolve) => setTimeout(resolve, 50));
     if (child.exitCode !== null) {
+      activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
       throw this.exitError ?? new Error(`Pi RPC process exited early with code ${child.exitCode}.`);
     }
   }
 
   async stop(): Promise<void> {
+    activePiRpcSessions.delete(this);
     this.cleanupMcpFile();
     const child = this.child;
     if (!child) {
@@ -432,6 +456,20 @@ export class PiRpcSession implements PiSession {
       pending.reject(error);
     }
     this.pending.clear();
+  }
+
+  cleanupSyncOnExit(): void {
+    activePiRpcSessions.delete(this);
+    this.cleanupMcpFile();
+    const child = this.child;
+    this.child = null;
+    if (child && child.exitCode === null) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Best-effort child shutdown during process exit.
+      }
+    }
   }
 
   private cleanupMcpFile(): void {

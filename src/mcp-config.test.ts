@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  cleanupAllMcpServersFiles,
   cleanupMcpServersFile,
   escapePiConfigLiteral,
   fingerprintMcpServers,
@@ -240,5 +241,26 @@ describe("mcp-config", () => {
     expect(existsSync(filePath)).toBe(false);
     // Double cleanup is a safe no-op.
     expect(() => cleanupMcpServersFile(filePath)).not.toThrow();
+  });
+
+  it("tracks active MCP config files and removes all remaining files on cleanupAllMcpServersFiles", () => {
+    const dir = makeTempDir();
+    const servers = translateAcpMcpServers([
+      {
+        type: "http",
+        name: "adj-slack",
+        url: "https://slack.example.com/mcp",
+        headers: [{ name: "Authorization", value: "Bearer secret" }],
+      },
+    ]);
+
+    const first = writeMcpServersFile(servers, { dir });
+    const second = writeMcpServersFile(servers, { dir });
+    expect(existsSync(first)).toBe(true);
+    expect(existsSync(second)).toBe(true);
+
+    cleanupAllMcpServersFiles();
+    expect(existsSync(first)).toBe(false);
+    expect(existsSync(second)).toBe(false);
   });
 });

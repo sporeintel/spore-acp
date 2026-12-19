@@ -3,6 +3,8 @@ import { format } from "node:util";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { AGENT_VERSION, createSporeAgent } from "./agent.js";
 import { runTerminalLogin } from "./auth.js";
+import { cleanupAllMcpServersFiles } from "./mcp-config.js";
+import { stopAllPiRpcSessions } from "./pi-bridge.js";
 
 function redirectConsoleToStderr(): void {
   const writeStderr = (...args: unknown[]) => {
@@ -62,7 +64,33 @@ async function main(): Promise<void> {
   });
 
   const connection = app.connect(stream);
-  await connection.closed;
+
+  let shuttingDown = false;
+  const handleShutdownSignal = (exitCode: number) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cleanupAllMcpServersFiles();
+    void stopAllPiRpcSessions()
+      .catch(() => {})
+      .finally(() => {
+        cleanupAllMcpServersFiles();
+        process.exit(exitCode);
+      });
+  };
+
+  const onSigTerm = () => handleShutdownSignal(143);
+  const onSigInt = () => handleShutdownSignal(130);
+  process.once("SIGTERM", onSigTerm);
+  process.once("SIGINT", onSigInt);
+
+  try {
+    await connection.closed;
+  } finally {
+    process.off("SIGTERM", onSigTerm);
+    process.off("SIGINT", onSigInt);
+    cleanupAllMcpServersFiles();
+    await stopAllPiRpcSessions().catch(() => {});
+  }
 }
 
 main().catch((err) => {

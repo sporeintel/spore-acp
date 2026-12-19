@@ -99,13 +99,12 @@ export function formatModelLabel(m: PiModelInfo): string {
   if (parts.length < 2) return base;
   const tier = parts.slice(1).find((part) => CONTEXT_TIER_RE.test(part));
   if (!tier || base.toLowerCase().includes(tier.toLowerCase())) return base;
-  const personalIdx = base.indexOf(" (personal)");
-  if (personalIdx !== -1) {
-    return `${base.slice(0, personalIdx)} (${tier} · personal)`;
-  }
-  const communityIdx = base.indexOf(" (community)");
-  if (communityIdx !== -1) {
-    return `${base.slice(0, communityIdx)} (${tier} · community)`;
+  for (const variant of ["personal", "community", "local"] as const) {
+    const suffix = ` (${variant})`;
+    const idx = base.indexOf(suffix);
+    if (idx !== -1) {
+      return `${base.slice(0, idx)} (${tier} · ${variant})`;
+    }
   }
   return `${base} (${tier})`;
 }
@@ -238,10 +237,13 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     if (!token) {
       return env;
     }
+    const serverUrl = auth.serverUrl ?? DEFAULT_DIRECT_URL;
     return {
       ...env,
-      SPORE_SERVER_URL: auth.serverUrl ?? DEFAULT_DIRECT_URL,
+      SPORE_SERVER_URL: serverUrl,
       SPORE_API_KEY: token,
+      SPORE_DIRECT_GATEWAY: "1",
+      SPORE_DAEMON_URL: serverUrl,
     };
   };
 

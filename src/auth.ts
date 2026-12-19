@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { loginViaBrowser, resolveAppUrl, type BrowserLoginOptions } from "./browser-auth.js";
 
@@ -43,6 +43,18 @@ export function normalizeServerUrl(raw: string): string {
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+export function isLoopbackUrl(url: string): boolean {
+  try {
+    const parsed = new URL(normalizeServerUrl(url));
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      isLoopbackHost(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function isElpUrl(url: string): boolean {
@@ -95,7 +107,10 @@ export function getDaemonTokenPath(
   if (dataDir) {
     return join(dataDir, DAEMON_TOKEN_FILENAME);
   }
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const home =
+    platform === "win32"
+      ? env.USERPROFILE?.trim() || env.HOME?.trim() || homedir()
+      : env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   if (platform === "darwin") {
     return join(home, "Library", "Application Support", "spore", DAEMON_TOKEN_FILENAME);
   }
@@ -103,8 +118,9 @@ export function getDaemonTokenPath(
     const appData = env.APPDATA?.trim() || join(home, "AppData", "Roaming");
     return join(appData, "spore", DAEMON_TOKEN_FILENAME);
   }
-  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
-  return join(xdgConfig, "spore", DAEMON_TOKEN_FILENAME);
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim();
+  const configDir = xdgConfig && isAbsolute(xdgConfig) ? xdgConfig : join(home, ".config");
+  return join(configDir, "spore", DAEMON_TOKEN_FILENAME);
 }
 
 export function readLocalDaemonToken(
@@ -113,12 +129,15 @@ export function readLocalDaemonToken(
 ): string | null {
   const tokenPath = getDaemonTokenPath(env, platform);
   try {
-    if (!existsSync(tokenPath)) return null;
-    const raw = readFileSync(tokenPath, "utf8").trim();
-    return raw.length > 0 ? raw : null;
+    if (existsSync(tokenPath)) {
+      const raw = readFileSync(tokenPath, "utf8").trim();
+      if (raw.length > 0) return raw;
+    }
   } catch {
-    return null;
+    // Ignore unreadable token file and fall back to SPORE_DIRECT_TOKEN.
   }
+  const envDirectToken = env.SPORE_DIRECT_TOKEN?.trim();
+  return envDirectToken ? envDirectToken : null;
 }
 
 export function getConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -247,8 +266,19 @@ export async function checkAuthAsync(
     return { authenticated: false };
   }
 
+  const config = loadSporeConfig(env);
+  const configDirectUrl =
+    config.serverUrl?.trim() &&
+    isLoopbackUrl(config.serverUrl) &&
+    !isElpUrl(config.serverUrl)
+      ? config.serverUrl.trim()
+      : undefined;
+
   const directUrl = normalizeServerUrl(
-    options?.directUrl?.trim() || env.SPORE_DAEMON_URL?.trim() || DEFAULT_DIRECT_URL,
+    options?.directUrl?.trim() ||
+      env.SPORE_DAEMON_URL?.trim() ||
+      configDirectUrl ||
+      DEFAULT_DIRECT_URL,
   );
   const healthy = await detectDirectGatewayHealth({
     url: directUrl,
