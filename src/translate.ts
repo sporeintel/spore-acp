@@ -74,7 +74,13 @@ export function mapToolKind(toolName: string): ToolKind {
   if (normalized === "edit" || normalized === "write" || normalized === "patch") return "edit";
   if (normalized === "delete" || normalized === "rm" || normalized === "remove") return "delete";
   if (normalized === "move" || normalized === "mv" || normalized === "rename") return "move";
-  if (normalized === "grep" || normalized === "find" || normalized === "search" || normalized === "ls") {
+  if (
+    normalized === "grep" ||
+    normalized === "find" ||
+    normalized === "search" ||
+    normalized === "ls" ||
+    normalized === "tool_search"
+  ) {
     return "search";
   }
   if (normalized === "bash" || normalized === "shell" || normalized === "exec" || normalized === "run") {
@@ -222,7 +228,11 @@ export function translatePiEventToAcpUpdates(event: Record<string, unknown>): Se
   if (eventType === "tool_execution_end") {
     const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
     if (!toolCallId) return [];
-    const isError = event.isError === true;
+    const resultRecord =
+      event.result && typeof event.result === "object" && !Array.isArray(event.result)
+        ? (event.result as Record<string, unknown>)
+        : null;
+    const isError = event.isError === true || resultRecord?.isError === true;
     const content = formatToolResultContent(event.result);
     return [
       {

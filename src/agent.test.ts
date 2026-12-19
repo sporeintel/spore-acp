@@ -1,9 +1,10 @@
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { client, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk";
+import { client, type McpServer, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSporeAgent, TERMINAL_AUTH_METHOD_ID } from "./agent.js";
+import type { PiMcpServerEntry } from "./mcp-config.js";
 import {
   buildPiRpcArgs,
   type PiEventListener,
@@ -223,6 +224,26 @@ describe("Spore ACP agent", () => {
       "-e",
       "/pi-spore/spore.ts",
     ]);
+
+    expect(
+      buildPiRpcArgs({
+        piEntry: "/pi/rpc-entry.js",
+        extPath: "/pi-spore/spore.ts",
+        sessionFile: "/tmp/sessions/abc.jsonl",
+        mcpExtensionPath: "/spore-acp/dist/mcp-extension.js",
+      }),
+    ).toEqual([
+      "/pi/rpc-entry.js",
+      "--mode",
+      "rpc",
+      "--session",
+      "/tmp/sessions/abc.jsonl",
+      "--no-extensions",
+      "-e",
+      "/pi-spore/spore.ts",
+      "-e",
+      "/spore-acp/dist/mcp-extension.js",
+    ]);
   });
 
   it("handles initialize (with load/resume capabilities), configOptions, streaming prompt with images, and cancel", async () => {
@@ -250,6 +271,7 @@ describe("Spore ACP agent", () => {
       expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
       expect(init.agentInfo?.name).toBe("spore-acp");
       expect(init.agentCapabilities?.loadSession).toBe(true);
+      expect(init.agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
       expect(init.agentCapabilities?.sessionCapabilities?.resume).toEqual({});
       expect(init.agentCapabilities?.promptCapabilities?.image).toBe(true);
       expect(init.agentCapabilities?.promptCapabilities?.embeddedContext).toBe(true);
@@ -584,5 +606,138 @@ describe("Spore ACP agent", () => {
         }),
       ).rejects.toMatchObject({ code: -32002 });
     });
+  });
+
+  it("forwards MCP servers on session/new, session/load, and session/resume without persisting secrets", async () => {
+    const sessionDir = makeSessionDir();
+    const receivedMcpConfigs: PiMcpServerEntry[][] = [];
+    const createdPis: MockPiSession[] = [];
+    let sessionId = "";
+
+    const httpServer: McpServer = {
+      type: "http",
+      name: "adj-slack",
+      url: "https://slack.example.com/mcp",
+      headers: [{ name: "Authorization", value: "Bearer top-secret-slack-token" }],
+    };
+    const stdioServer: McpServer = {
+      name: "local-tools",
+      command: "/usr/local/bin/mcp-local",
+      args: ["--stdio"],
+      env: [{ name: "API_SECRET", value: "top-secret-env-value" }],
+    };
+
+    const agent1 = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: (_cwd, _env, ctx) => {
+        receivedMcpConfigs.push(ctx.mcpServers);
+        const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+        createdPis.push(pi);
+        return pi;
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agent1, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        const created = await ctx.request("session/new", {
+          cwd: process.cwd(),
+          mcpServers: [httpServer, stdioServer],
+        });
+        sessionId = created.sessionId;
+
+        expect(receivedMcpConfigs).toHaveLength(1);
+        expect(receivedMcpConfigs[0]).toEqual([
+          {
+            name: "adj-slack",
+            config: {
+              type: "http",
+              url: "https://slack.example.com/mcp",
+              headers: { Authorization: "Bearer top-secret-slack-token" },
+              exposure: "deferred",
+            },
+          },
+          {
+            name: "local-tools",
+            config: {
+              type: "stdio",
+              command: "/usr/local/bin/mcp-local",
+              args: ["--stdio"],
+              env: { API_SECRET: "top-secret-env-value" },
+              exposure: "deferred",
+            },
+          },
+        ]);
+
+        // Session metadata on disk must NOT persist secret headers or env tokens.
+        const rawMeta = readFileSync(join(sessionDir, `${sessionId}.json`), "utf8");
+        expect(rawMeta).not.toContain("top-secret-slack-token");
+        expect(rawMeta).not.toContain("top-secret-env-value");
+        expect(rawMeta).not.toContain("adj-slack");
+
+        // Resuming the already-running session with identical MCP servers reuses Pi.
+        await ctx.request("session/resume", {
+          sessionId,
+          cwd: process.cwd(),
+          mcpServers: [httpServer, stdioServer],
+        });
+        expect(receivedMcpConfigs).toHaveLength(1);
+        expect(createdPis[0]?.stopped).toBe(false);
+
+        // Resuming with updated MCP servers restarts Pi with the new server list.
+        await ctx.request("session/resume", {
+          sessionId,
+          cwd: process.cwd(),
+          mcpServers: [
+            {
+              type: "http",
+              name: "adj-notion",
+              url: "https://notion.example.com/mcp",
+              headers: [{ name: "Authorization", value: "Bearer notion-token" }],
+            },
+          ],
+        });
+        expect(createdPis[0]?.stopped).toBe(true);
+        expect(receivedMcpConfigs).toHaveLength(2);
+        expect(receivedMcpConfigs[1]?.map((s) => s.name)).toEqual(["adj-notion"]);
+      });
+
+    // Process 2: session/load forwards incoming mcpServers into the newly spawned Pi session.
+    const agent2 = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: (_cwd, _env, ctx) => {
+        receivedMcpConfigs.push(ctx.mcpServers);
+        const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+        createdPis.push(pi);
+        return pi;
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agent2, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        await ctx.request("session/load", {
+          sessionId,
+          cwd: process.cwd(),
+          mcpServers: [httpServer],
+        });
+
+        expect(receivedMcpConfigs).toHaveLength(3);
+        expect(receivedMcpConfigs[2]?.map((s) => s.name)).toEqual(["adj-slack"]);
+      });
   });
 });

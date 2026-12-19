@@ -84,6 +84,7 @@ describe("agentclientprotocol/registry CI verification", () => {
 
       const capabilities = result.agentCapabilities as Record<string, unknown>;
       expect(capabilities?.loadSession).toBe(true);
+      expect(capabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
       expect((capabilities?.sessionCapabilities as Record<string, unknown>)?.resume).toEqual({});
 
       const authMethods = result.authMethods as Array<Record<string, unknown>>;
