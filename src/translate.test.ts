@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { promptBlocksToPiInput, translatePiEventToAcpUpdates } from "./translate.js";
+import {
+  promptBlocksToPiInput,
+  translatePiEventToAcpUpdates,
+  translatePiMessagesToAcpReplayUpdates,
+} from "./translate.js";
 
 describe("prompt and event translation", () => {
   it("converts text, image, embedded context, and resource link blocks", () => {
@@ -86,6 +90,80 @@ describe("prompt and event translation", () => {
         status: "completed",
         content: [{ type: "content", content: { type: "text", text: "file body" } }],
         rawOutput: { content: [{ type: "text", text: "file body" }] },
+      },
+    ]);
+  });
+
+  it("translates persisted Pi session messages into ACP replay updates", () => {
+    const updates = translatePiMessagesToAcpReplayUpdates([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect app.ts" },
+          { type: "image", data: "aW1n", mimeType: "image/png" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Let me read the file." },
+          {
+            type: "toolCall",
+            id: "tc_read_1",
+            name: "read",
+            arguments: { path: "app.ts" },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "tc_read_1",
+        toolName: "read",
+        content: [{ type: "text", text: "console.log('hi')" }],
+        isError: false,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "It prints hi." }],
+      },
+      {
+        role: "system",
+        content: "ignored system entry",
+      },
+    ]);
+
+    expect(updates).toEqual([
+      {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Inspect app.ts" },
+      },
+      {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "image", data: "aW1n", mimeType: "image/png" },
+      },
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Let me read the file." },
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_read_1",
+        name: "read",
+        title: "read app.ts",
+        kind: "read",
+        status: "in_progress",
+        rawInput: { path: "app.ts" },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc_read_1",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "console.log('hi')" } }],
+        rawOutput: { content: [{ type: "text", text: "console.log('hi')" }] },
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "It prints hi." },
       },
     ]);
   });
