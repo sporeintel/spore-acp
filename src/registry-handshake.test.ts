@@ -79,13 +79,16 @@ describe("agentclientprotocol/registry CI verification", () => {
 
       const result = initResp.result as Record<string, unknown>;
       expect(result).toBeDefined();
+      const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
       expect(result.protocolVersion).toBe(1);
       expect((result.agentInfo as Record<string, unknown>)?.name).toBe("spore-acp");
+      expect((result.agentInfo as Record<string, unknown>)?.version).toBe(pkg.version);
 
       const capabilities = result.agentCapabilities as Record<string, unknown>;
       expect(capabilities?.loadSession).toBe(true);
       expect(capabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
       expect((capabilities?.sessionCapabilities as Record<string, unknown>)?.resume).toEqual({});
+      expect((capabilities?.sessionCapabilities as Record<string, unknown>)?.list).toEqual({});
 
       const authMethods = result.authMethods as Array<Record<string, unknown>>;
       expect(Array.isArray(authMethods)).toBe(true);
