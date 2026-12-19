@@ -82,6 +82,10 @@ describe("agentclientprotocol/registry CI verification", () => {
       expect(result.protocolVersion).toBe(1);
       expect((result.agentInfo as Record<string, unknown>)?.name).toBe("spore-acp");
 
+      const capabilities = result.agentCapabilities as Record<string, unknown>;
+      expect(capabilities?.loadSession).toBe(true);
+      expect((capabilities?.sessionCapabilities as Record<string, unknown>)?.resume).toEqual({});
+
       const authMethods = result.authMethods as Array<Record<string, unknown>>;
       expect(Array.isArray(authMethods)).toBe(true);
       expect(authMethods.length).toBeGreaterThan(0);

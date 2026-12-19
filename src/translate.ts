@@ -4,6 +4,7 @@ import type {
   ToolCallContent,
   ToolKind,
 } from "@agentclientprotocol/sdk";
+import type { PiSessionMessage } from "./pi-bridge.js";
 
 export interface PiImageContent {
   type: "image";
@@ -235,4 +236,141 @@ export function translatePiEventToAcpUpdates(event: Record<string, unknown>): Se
   }
 
   return [];
+}
+
+export function translatePiMessagesToAcpReplayUpdates(
+  messages: PiSessionMessage[],
+): SessionUpdate[] {
+  const updates: SessionUpdate[] = [];
+
+  for (const message of messages) {
+    if (!message || typeof message.role !== "string") continue;
+
+    if (message.role === "user") {
+      if (typeof message.content === "string") {
+        if (message.content.length > 0) {
+          updates.push({
+            sessionUpdate: "user_message_chunk",
+            content: {
+              type: "text",
+              text: message.content,
+            },
+          });
+        }
+        continue;
+      }
+
+      if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (!part || typeof part !== "object") continue;
+          const item = part as Record<string, unknown>;
+          if (item.type === "text" && typeof item.text === "string" && item.text.length > 0) {
+            updates.push({
+              sessionUpdate: "user_message_chunk",
+              content: {
+                type: "text",
+                text: item.text,
+              },
+            });
+          } else if (
+            item.type === "image" &&
+            typeof item.data === "string" &&
+            typeof item.mimeType === "string"
+          ) {
+            updates.push({
+              sessionUpdate: "user_message_chunk",
+              content: {
+                type: "image",
+                data: item.data,
+                mimeType: item.mimeType,
+              },
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (message.role === "assistant") {
+      if (typeof message.content === "string") {
+        if (message.content.length > 0) {
+          updates.push({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: message.content,
+            },
+          });
+        }
+        continue;
+      }
+
+      if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (!part || typeof part !== "object") continue;
+          const item = part as Record<string, unknown>;
+          if (
+            item.type === "thinking" &&
+            typeof item.thinking === "string" &&
+            item.thinking.length > 0
+          ) {
+            updates.push({
+              sessionUpdate: "agent_thought_chunk",
+              content: {
+                type: "text",
+                text: item.thinking,
+              },
+            });
+          } else if (
+            item.type === "text" &&
+            typeof item.text === "string" &&
+            item.text.length > 0
+          ) {
+            updates.push({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: item.text,
+              },
+            });
+          } else if (
+            item.type === "toolCall" &&
+            typeof item.id === "string" &&
+            item.id.length > 0
+          ) {
+            const toolName =
+              typeof item.name === "string" && item.name.length > 0 ? item.name : "tool";
+            updates.push({
+              sessionUpdate: "tool_call",
+              toolCallId: item.id,
+              name: toolName,
+              title: formatToolTitle(toolName, item.arguments),
+              kind: mapToolKind(toolName),
+              status: "in_progress",
+              rawInput: item.arguments,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (message.role === "toolResult") {
+      const toolCallId = typeof message.toolCallId === "string" ? message.toolCallId : "";
+      if (!toolCallId) continue;
+      const rawResult = Array.isArray(message.content)
+        ? { content: message.content }
+        : message.content;
+      const content = formatToolResultContent(rawResult);
+      updates.push({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: message.isError === true ? "failed" : "completed",
+        ...(content.length > 0 ? { content } : {}),
+        rawOutput: rawResult,
+      });
+    }
+  }
+
+  return updates;
 }

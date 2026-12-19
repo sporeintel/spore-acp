@@ -9,8 +9,19 @@ import {
   type SessionConfigSelectOption,
 } from "@agentclientprotocol/sdk";
 import { type AuthCheckResult, checkAuth } from "./auth.js";
-import { type PiModelInfo, PiRpcSession, type PiSession } from "./pi-bridge.js";
-import { promptBlocksToPiInput, translatePiEventToAcpUpdates } from "./translate.js";
+import {
+  type PiModelInfo,
+  PiRpcSession,
+  type PiSession,
+  type PiSessionMessage,
+  readPiSessionMessagesFromFile,
+} from "./pi-bridge.js";
+import { isValidSessionId, SessionStore } from "./session-store.js";
+import {
+  promptBlocksToPiInput,
+  translatePiEventToAcpUpdates,
+  translatePiMessagesToAcpReplayUpdates,
+} from "./translate.js";
 
 export const AGENT_NAME = "spore-acp";
 export const AGENT_TITLE = "Spore";
@@ -34,19 +45,33 @@ interface ActiveTurn {
 interface ManagedSession {
   id: string;
   cwd: string;
+  sessionFile: string;
   pi: PiSession;
   models: PiModelInfo[];
   currentModelId: string;
   thinkingLevels: string[];
   currentThinkingLevel: string;
   activeTurn: ActiveTurn | null;
+  exited: boolean;
+  unsubscribeExit: () => void;
+}
+
+export interface CreatePiSessionContext {
+  sessionId: string;
+  sessionFile: string;
 }
 
 export interface SporeAgentOptions {
   env?: NodeJS.ProcessEnv;
   scriptPath?: string;
+  sessionDir?: string;
+  sessionStore?: SessionStore;
   checkAuthFn?: (env?: NodeJS.ProcessEnv) => AuthCheckResult;
-  createPiSession?: (cwd: string, env: NodeJS.ProcessEnv) => PiSession;
+  createPiSession?: (
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    context: CreatePiSessionContext,
+  ) => PiSession;
 }
 
 function formatModelLabel(m: PiModelInfo): string {
@@ -115,6 +140,23 @@ function buildConfigOptions(session: ManagedSession): SessionConfigOption[] {
   return options;
 }
 
+function buildSessionStatePayload(session: ManagedSession) {
+  return {
+    configOptions: buildConfigOptions(session),
+    ...(session.models.length > 0
+      ? {
+          models: {
+            currentModelId: session.currentModelId,
+            availableModels: session.models.map((m) => ({
+              modelId: m.id,
+              name: formatModelLabel(m),
+            })),
+          },
+        }
+      : {}),
+  };
+}
+
 export function buildTerminalAuthMethod(scriptPath: string): AuthMethod {
   return {
     id: TERMINAL_AUTH_METHOD_ID,
@@ -137,51 +179,16 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   const env = options.env ?? process.env;
   const scriptPath = options.scriptPath ?? process.argv[1] ?? "spore-acp";
   const authCheck = options.checkAuthFn ?? checkAuth;
+  const sessionStore = options.sessionStore ?? new SessionStore({ dir: options.sessionDir, env });
   const createPiSession =
-    options.createPiSession ?? ((cwd, sessionEnv) => new PiRpcSession({ cwd, env: sessionEnv }));
+    options.createPiSession ??
+    ((cwd, sessionEnv, context) =>
+      new PiRpcSession({ cwd, env: sessionEnv, sessionFile: context.sessionFile }));
 
   const sessions = new Map<string, ManagedSession>();
+  const pendingLoads = new Map<string, Promise<ManagedSession>>();
 
-  const cleanupAllSessions = async () => {
-    const active = [...sessions.values()];
-    sessions.clear();
-    await Promise.allSettled(active.map((s) => s.pi.stop()));
-  };
-
-  const app = agent();
-
-  app.onConnect((connection) => {
-    connection.closed.finally(() => {
-      void cleanupAllSessions();
-    });
-  });
-
-  app.onRequest("initialize", async () => {
-    return {
-      protocolVersion: PROTOCOL_VERSION,
-      agentInfo: {
-        name: AGENT_NAME,
-        title: AGENT_TITLE,
-        version: AGENT_VERSION,
-      },
-      agentCapabilities: {
-        promptCapabilities: {
-          image: true,
-          embeddedContext: true,
-        },
-      },
-      authMethods: [buildTerminalAuthMethod(scriptPath)],
-    };
-  });
-
-  app.onRequest("auth/status", async () => {
-    const auth = authCheck(env);
-    return {
-      state: auth.authenticated ? "authenticated" : "unauthenticated",
-    };
-  });
-
-  app.onRequest("session/new", async ({ params }) => {
+  const ensureAuthenticated = () => {
     const auth = authCheck(env);
     if (!auth.authenticated) {
       throw RequestError.authRequired(
@@ -189,8 +196,29 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
         "Spore authentication required. Run `spore-acp --login` or set SPORE_API_KEY.",
       );
     }
+  };
 
-    const pi = createPiSession(params.cwd, env);
+  const cleanupAllSessions = async () => {
+    const active = [...sessions.values()];
+    sessions.clear();
+    for (const s of active) {
+      s.unsubscribeExit();
+    }
+    await Promise.allSettled(active.map((s) => s.pi.stop()));
+  };
+
+  const startManagedSession = async (params: {
+    sessionId: string;
+    cwd: string;
+    sessionFile: string;
+    preferredModelId?: string;
+    preferredThinkingLevel?: string;
+    createdAt?: string;
+  }): Promise<ManagedSession> => {
+    const pi = createPiSession(params.cwd, env, {
+      sessionId: params.sessionId,
+      sessionFile: params.sessionFile,
+    });
     await pi.start();
 
     let allModels: PiModelInfo[] = [];
@@ -213,49 +241,199 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
     const sporeModels = allModels.filter((m) => m.provider === "spore");
     const models = sporeModels.length > 0 ? sporeModels : allModels;
-    let currentModelId =
-      state.model?.provider === "spore" && state.model.id
-        ? state.model.id
-        : (models[0]?.id ?? "");
+    const stateModelId = state.model?.provider === "spore" && state.model.id ? state.model.id : "";
+    const desiredModelId = params.preferredModelId || stateModelId || models[0]?.id || "";
+    let currentModelId = desiredModelId;
 
-    if (currentModelId && state.model?.id !== currentModelId && sporeModels.length > 0) {
-      const switched = await pi.setModel("spore", currentModelId).catch(() => null);
+    if (
+      desiredModelId &&
+      (state.model?.provider !== "spore" || state.model?.id !== desiredModelId) &&
+      (sporeModels.length > 0 || Boolean(params.preferredModelId))
+    ) {
+      const switched = await pi.setModel("spore", desiredModelId).catch(() => null);
       if (switched?.id) {
         currentModelId = switched.id;
+      } else if (params.preferredModelId) {
+        currentModelId = stateModelId || models[0]?.id || desiredModelId;
       }
       thinkingLevels = await pi.getAvailableThinkingLevels().catch(() => thinkingLevels);
     }
 
-    const currentThinkingLevel = state.thinkingLevel ?? thinkingLevels[0] ?? "";
+    let currentThinkingLevel = state.thinkingLevel ?? thinkingLevels[0] ?? "";
+    if (
+      params.preferredThinkingLevel &&
+      currentThinkingLevel !== params.preferredThinkingLevel &&
+      (thinkingLevels.length === 0 || thinkingLevels.includes(params.preferredThinkingLevel))
+    ) {
+      try {
+        await pi.setThinkingLevel(params.preferredThinkingLevel);
+        currentThinkingLevel = params.preferredThinkingLevel;
+      } catch {
+        // Keep Pi's active thinking level if restoring the saved level fails.
+      }
+    }
 
-    const sessionId = randomUUID();
     const managed: ManagedSession = {
-      id: sessionId,
+      id: params.sessionId,
       cwd: params.cwd,
+      sessionFile: params.sessionFile,
       pi,
       models,
       currentModelId,
       thinkingLevels,
       currentThinkingLevel,
       activeTurn: null,
+      exited: false,
+      unsubscribeExit: () => {},
     };
-    sessions.set(sessionId, managed);
+
+    managed.unsubscribeExit = pi.onEvent((event) => {
+      if (event.type === "process_exit") {
+        managed.exited = true;
+      }
+    });
+
+    const now = new Date().toISOString();
+    sessionStore.save({
+      sessionId: params.sessionId,
+      sessionFile: params.sessionFile,
+      cwd: params.cwd,
+      modelId: currentModelId,
+      ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
+      createdAt: params.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    sessions.set(params.sessionId, managed);
+    return managed;
+  };
+
+  const loadOrResumeSession = async (
+    sessionId: string,
+    requestedCwd: string,
+  ): Promise<ManagedSession> => {
+    ensureAuthenticated();
+
+    if (!isValidSessionId(sessionId)) {
+      throw RequestError.invalidParams({ sessionId }, "Invalid sessionId.");
+    }
+
+    const existing = sessions.get(sessionId);
+    if (existing && !existing.exited) {
+      sessionStore.update(sessionId, { updatedAt: new Date().toISOString() });
+      return existing;
+    }
+    if (existing?.exited) {
+      existing.unsubscribeExit();
+      sessions.delete(sessionId);
+    }
+
+    const inFlight = pendingLoads.get(sessionId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const persisted = sessionStore.load(sessionId);
+    if (!persisted) {
+      throw RequestError.sessionNotFound(sessionId);
+    }
+
+    const loadPromise = startManagedSession({
+      sessionId: persisted.sessionId,
+      cwd: requestedCwd || persisted.cwd,
+      sessionFile: persisted.sessionFile,
+      preferredModelId: persisted.modelId,
+      preferredThinkingLevel: persisted.thinkingLevel,
+      createdAt: persisted.createdAt,
+    }).finally(() => {
+      pendingLoads.delete(sessionId);
+    });
+
+    pendingLoads.set(sessionId, loadPromise);
+    return loadPromise;
+  };
+
+  const app = agent();
+
+  app.onConnect((connection) => {
+    connection.closed.finally(() => {
+      void cleanupAllSessions();
+    });
+  });
+
+  app.onRequest("initialize", async () => {
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: {
+        name: AGENT_NAME,
+        title: AGENT_TITLE,
+        version: AGENT_VERSION,
+      },
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: {
+          image: true,
+          embeddedContext: true,
+        },
+        sessionCapabilities: {
+          resume: {},
+        },
+      },
+      authMethods: [buildTerminalAuthMethod(scriptPath)],
+    };
+  });
+
+  app.onRequest("auth/status", async () => {
+    const auth = authCheck(env);
+    return {
+      state: auth.authenticated ? "authenticated" : "unauthenticated",
+    };
+  });
+
+  app.onRequest("session/new", async ({ params }) => {
+    ensureAuthenticated();
+
+    const sessionId = randomUUID();
+    const sessionFile = sessionStore.ensureSessionFile(sessionId);
+    const managed = await startManagedSession({
+      sessionId,
+      cwd: params.cwd,
+      sessionFile,
+    });
 
     return {
       sessionId,
-      configOptions: buildConfigOptions(managed),
-      ...(models.length > 0
-        ? {
-            models: {
-              currentModelId,
-              availableModels: models.map((m) => ({
-                modelId: m.id,
-                name: formatModelLabel(m),
-              })),
-            },
-          }
-        : {}),
+      ...buildSessionStatePayload(managed),
     };
+  });
+
+  app.onRequest("session/load", async ({ params, client }) => {
+    const managed = await loadOrResumeSession(params.sessionId, params.cwd);
+
+    let messages: PiSessionMessage[] = [];
+    try {
+      messages = await managed.pi.getMessages();
+    } catch {
+      messages = readPiSessionMessagesFromFile(managed.sessionFile);
+    }
+    if (messages.length === 0) {
+      messages = readPiSessionMessagesFromFile(managed.sessionFile);
+    }
+
+    const replayUpdates = translatePiMessagesToAcpReplayUpdates(messages);
+    for (const update of replayUpdates) {
+      await client.notify("session/update", {
+        sessionId: managed.id,
+        update,
+      });
+    }
+
+    return buildSessionStatePayload(managed);
+  });
+
+  app.onRequest("session/resume", async ({ params }) => {
+    const managed = await loadOrResumeSession(params.sessionId, params.cwd);
+    return buildSessionStatePayload(managed);
   });
 
   app.onRequest("session/set_config_option", async ({ params }) => {
@@ -276,6 +454,10 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       if (state.thinkingLevel) {
         session.currentThinkingLevel = state.thinkingLevel;
       }
+      sessionStore.update(session.id, {
+        modelId: session.currentModelId,
+        ...(session.currentThinkingLevel ? { thinkingLevel: session.currentThinkingLevel } : {}),
+      });
       return {
         configOptions: buildConfigOptions(session),
       };
@@ -284,6 +466,9 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     if (params.configId === "thought_level") {
       await session.pi.setThinkingLevel(value);
       session.currentThinkingLevel = value;
+      sessionStore.update(session.id, {
+        thinkingLevel: session.currentThinkingLevel,
+      });
       return {
         configOptions: buildConfigOptions(session),
       };
@@ -312,6 +497,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
         settled = true;
         unsubscribe();
         session.activeTurn = null;
+        sessionStore.update(session.id, { updatedAt: new Date().toISOString() });
         void notifyChain.finally(() => resolve({ stopReason }));
       };
 
@@ -409,7 +595,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
+    if (session.activeTurn) {
+      session.activeTurn.cancelled = true;
+      await session.pi.abort().catch(() => {});
+    }
     sessions.delete(params.sessionId);
+    session.unsubscribeExit();
     await session.pi.stop();
     return {};
   });

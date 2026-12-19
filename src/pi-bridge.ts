@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { PiImageContent } from "./translate.js";
@@ -16,6 +17,41 @@ export interface PiSessionState {
   thinkingLevel?: string;
   isStreaming?: boolean;
   sessionId?: string;
+  sessionFile?: string;
+}
+
+export interface PiTextContent {
+  type: "text";
+  text: string;
+}
+
+export interface PiThinkingContent {
+  type: "thinking";
+  thinking: string;
+  redacted?: boolean;
+}
+
+export interface PiToolCallContent {
+  type: "toolCall";
+  id: string;
+  name: string;
+  arguments?: unknown;
+}
+
+export type PiMessageContentPart =
+  | PiTextContent
+  | PiThinkingContent
+  | PiImageContent
+  | PiToolCallContent
+  | Record<string, unknown>;
+
+export interface PiSessionMessage {
+  role: string;
+  content?: string | PiMessageContentPart[];
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  timestamp?: number;
 }
 
 export type PiEventListener = (event: Record<string, unknown>) => void;
@@ -25,6 +61,7 @@ export interface PiSession {
   stop(): Promise<void>;
   onEvent(listener: PiEventListener): () => void;
   getState(): Promise<PiSessionState>;
+  getMessages(): Promise<PiSessionMessage[]>;
   getAvailableModels(): Promise<PiModelInfo[]>;
   getAvailableThinkingLevels(): Promise<string[]>;
   setModel(provider: string, modelId: string): Promise<PiModelInfo>;
@@ -35,9 +72,57 @@ export interface PiSession {
 
 export interface PiRpcSessionOptions {
   cwd: string;
+  sessionFile?: string;
   env?: NodeJS.ProcessEnv;
   piEntryPath?: string;
   piSporeExtensionPath?: string;
+}
+
+export function buildPiRpcArgs(options: {
+  piEntry: string;
+  extPath: string;
+  sessionFile?: string;
+}): string[] {
+  return [
+    options.piEntry,
+    "--mode",
+    "rpc",
+    ...(options.sessionFile ? ["--session", options.sessionFile] : ["--no-session"]),
+    "--no-extensions",
+    "-e",
+    options.extPath,
+  ];
+}
+
+export function readPiSessionMessagesFromFile(sessionFile: string): PiSessionMessage[] {
+  if (!sessionFile || !existsSync(sessionFile)) {
+    return [];
+  }
+
+  let raw: string;
+  try {
+    raw = readFileSync(sessionFile, "utf8");
+  } catch {
+    return [];
+  }
+
+  const messages: PiSessionMessage[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed) as Record<string, unknown>;
+      if (entry.type === "message" && entry.message && typeof entry.message === "object") {
+        const msg = entry.message as Record<string, unknown>;
+        if (typeof msg.role === "string") {
+          messages.push(msg as unknown as PiSessionMessage);
+        }
+      }
+    } catch {
+      // Skip malformed JSONL lines.
+    }
+  }
+  return messages;
 }
 
 export function resolvePiEntryPath(): string {
@@ -72,7 +157,11 @@ export class PiRpcSession implements PiSession {
 
     const piEntry = this.options.piEntryPath ?? resolvePiEntryPath();
     const extPath = this.options.piSporeExtensionPath ?? resolvePiSporeExtensionPath();
-    const args = [piEntry, "--mode", "rpc", "--no-extensions", "-e", extPath];
+    const args = buildPiRpcArgs({
+      piEntry,
+      extPath,
+      sessionFile: this.options.sessionFile,
+    });
 
     const child = spawn(process.execPath, args, {
       cwd: this.options.cwd,
@@ -155,6 +244,13 @@ export class PiRpcSession implements PiSession {
   async getState(): Promise<PiSessionState> {
     const data = await this.sendCommand({ type: "get_state" });
     return (data ?? {}) as PiSessionState;
+  }
+
+  async getMessages(): Promise<PiSessionMessage[]> {
+    const data = (await this.sendCommand({ type: "get_messages" })) as
+      | { messages?: PiSessionMessage[] }
+      | undefined;
+    return Array.isArray(data?.messages) ? data.messages : [];
   }
 
   async getAvailableModels(): Promise<PiModelInfo[]> {
