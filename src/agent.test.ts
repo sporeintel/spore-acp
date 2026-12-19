@@ -1,9 +1,16 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { client, type McpServer, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSporeAgent, TERMINAL_AUTH_METHOD_ID } from "./agent.js";
+import {
+  AGENT_VERSION,
+  createSporeAgent,
+  formatModelLabel,
+  TERMINAL_AUTH_METHOD_ID,
+} from "./agent.js";
+import { DAEMON_TOKEN_FILENAME, DEFAULT_DIRECT_URL } from "./auth.js";
 import type { PiMcpServerEntry } from "./mcp-config.js";
 import {
   buildPiRpcArgs,
@@ -14,6 +21,7 @@ import {
   type PiSessionState,
   readPiSessionMessagesFromFile,
 } from "./pi-bridge.js";
+import { SessionStore } from "./session-store.js";
 import type { PiImageContent } from "./translate.js";
 
 const tempDirs: string[] = [];
@@ -270,9 +278,11 @@ describe("Spore ACP agent", () => {
 
       expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
       expect(init.agentInfo?.name).toBe("spore-acp");
+      expect(init.agentInfo?.version).toBe(AGENT_VERSION);
       expect(init.agentCapabilities?.loadSession).toBe(true);
       expect(init.agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
       expect(init.agentCapabilities?.sessionCapabilities?.resume).toEqual({});
+      expect(init.agentCapabilities?.sessionCapabilities?.list).toEqual({});
       expect(init.agentCapabilities?.promptCapabilities?.image).toBe(true);
       expect(init.agentCapabilities?.promptCapabilities?.embeddedContext).toBe(true);
       const firstAuth = init.authMethods?.[0];
@@ -738,6 +748,244 @@ describe("Spore ACP agent", () => {
 
         expect(receivedMcpConfigs).toHaveLength(3);
         expect(receivedMcpConfigs[2]?.map((s) => s.name)).toEqual(["adj-slack"]);
+      });
+  });
+
+  it("reads AGENT_VERSION dynamically from package.json", () => {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version: string };
+    expect(AGENT_VERSION).toBe(pkg.version);
+    expect(AGENT_VERSION.length).toBeGreaterThan(0);
+  });
+
+  it("formats catalog, custom, and BYO model labels cleanly", () => {
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "qwen3-coder-30b:64k",
+        name: "Qwen3 Coder 30B 64k",
+      }),
+    ).toBe("Qwen3 Coder 30B 64k");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "qwen4-35b-a3b:128k:personal",
+        name: "Qwen4 35B A3B (personal)",
+      }),
+    ).toBe("Qwen4 35B A3B (128k · personal)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "qwen3-coder-30b:64k:community",
+        name: "Qwen3 Coder 30B (community)",
+      }),
+    ).toBe("Qwen3 Coder 30B (64k · community)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "my-local-gguf",
+        name: "My Local GGUF",
+      }),
+    ).toBe("My Local GGUF");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "my-local-gguf",
+      }),
+    ).toBe("my-local-gguf");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "local:llama-3.2-3b",
+        name: "Llama 3.2 3B",
+      }),
+    ).toBe("Llama 3.2 3B");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "custom:my-model",
+        name: "My Custom Model",
+      }),
+    ).toBe("My Custom Model");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "local:my-gguf:32k",
+        name: "My GGUF",
+      }),
+    ).toBe("My GGUF (32k)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "custom:my-gguf:64k:personal",
+        name: "My GGUF (personal)",
+      }),
+    ).toBe("My GGUF (64k · personal)");
+    expect(
+      formatModelLabel({
+        provider: "spore",
+        id: "local:my-gguf:32k",
+      }),
+    ).toBe("local:my-gguf:32k");
+  });
+
+  it("supports ACP session/list with cwd filtering, updatedAt ordering, titles, and corrupt-file resilience", async () => {
+    const sessionDir = makeSessionDir();
+    const store = new SessionStore({ dir: sessionDir });
+
+    const s1File = store.ensureSessionFile("sess-alpha");
+    store.save({
+      sessionId: "sess-alpha",
+      sessionFile: s1File,
+      cwd: "/workspace/alpha",
+      modelId: "qwen3-coder-30b:64k",
+      title: "Fix auth bug",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T02:00:00.000Z",
+    });
+
+    const s2File = store.ensureSessionFile("sess-beta");
+    store.save({
+      sessionId: "sess-beta",
+      sessionFile: s2File,
+      cwd: "/workspace/beta",
+      modelId: "qwen3-coder-30b:64k",
+      title: "Build dashboard",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T05:00:00.000Z",
+    });
+
+    writeFileSync(join(sessionDir, "broken.json"), "not-json", "utf8");
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: (_cwd, _env, ctx) => new MockPiSession({ sessionFile: ctx.sessionFile }),
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        const init = await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        expect(init.agentCapabilities?.sessionCapabilities).toEqual({ resume: {}, list: {} });
+
+        const all = await ctx.request("session/list", {});
+        expect(all.sessions).toEqual([
+          {
+            sessionId: "sess-beta",
+            cwd: "/workspace/beta",
+            updatedAt: "2026-01-02T05:00:00.000Z",
+            title: "Build dashboard",
+          },
+          {
+            sessionId: "sess-alpha",
+            cwd: "/workspace/alpha",
+            updatedAt: "2026-01-01T02:00:00.000Z",
+            title: "Fix auth bug",
+          },
+        ]);
+
+        const alphaOnly = await ctx.request("session/list", { cwd: "/workspace/alpha" });
+        expect(alphaOnly.sessions).toEqual([
+          {
+            sessionId: "sess-alpha",
+            cwd: "/workspace/alpha",
+            updatedAt: "2026-01-01T02:00:00.000Z",
+            title: "Fix auth bug",
+          },
+        ]);
+
+        // New session gets its title derived from the first user prompt and appears first in session/list.
+        const created = await ctx.request("session/new", {
+          cwd: "/workspace/alpha",
+          mcpServers: [],
+        });
+        await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Explain the direct gateway architecture" }],
+        });
+
+        const afterPrompt = await ctx.request("session/list", { cwd: "/workspace/alpha" });
+        expect(afterPrompt.sessions[0]?.sessionId).toBe(created.sessionId);
+        expect(afterPrompt.sessions[0]?.title).toBe("Explain the direct gateway architecture");
+      });
+  });
+
+  it("auto-authenticates with a live Spore Desktop DirectGateway and rejects stale daemon_token files", async () => {
+    const tempHome = makeSessionDir();
+    const sessionDir = makeSessionDir();
+    const dataDir = join(tempHome, "spore-data");
+    mkdirSync(dataDir, { recursive: true });
+    const daemonToken = "spore_daemon_auto_connect_secret";
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), `${daemonToken}\n`, "utf8");
+
+    const env: NodeJS.ProcessEnv = { HOME: tempHome, SPORE_DATA_DIR: dataDir };
+
+    // Case 1: Stale daemon_token file when DirectGateway is NOT running -> unauthenticated.
+    const downAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async () => {
+        throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
+      },
+      createPiSession: () => new MockPiSession(),
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(downAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        const status = await ctx.request("auth/status", {});
+        expect(status.state).toBe("unauthenticated");
+        await expect(
+          ctx.request("session/new", { cwd: tempHome, mcpServers: [] }),
+        ).rejects.toMatchObject({ code: -32000 });
+      });
+
+    // Case 2: Live DirectGateway -> zero-login authenticated and session receives DirectGateway env.
+    let receivedEnv: NodeJS.ProcessEnv | undefined;
+    const liveAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async (url) => {
+        expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
+        return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      createPiSession: (_cwd, sessionEnv, ctx) => {
+        receivedEnv = sessionEnv;
+        return new MockPiSession({ sessionFile: ctx.sessionFile });
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(liveAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        const status = await ctx.request("auth/status", {});
+        expect(status.state).toBe("authenticated");
+
+        const created = await ctx.request("session/new", { cwd: tempHome, mcpServers: [] });
+        expect(receivedEnv?.SPORE_SERVER_URL).toBe(DEFAULT_DIRECT_URL);
+        expect(receivedEnv?.SPORE_API_KEY).toBe(daemonToken);
+        // Caller env is never mutated and daemon_token is never persisted in session metadata.
+        expect(env.SPORE_API_KEY).toBeUndefined();
+        const rawMeta = readFileSync(join(sessionDir, `${created.sessionId}.json`), "utf8");
+        expect(rawMeta).not.toContain(daemonToken);
       });
   });
 });

@@ -4,6 +4,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -21,8 +22,13 @@ export interface PersistedSessionRecord {
   cwd: string;
   modelId: string;
   thinkingLevel?: string;
+  title?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ListSessionsOptions {
+  cwd?: string;
 }
 
 export interface SessionStoreOptions {
@@ -150,6 +156,7 @@ export class SessionStore {
       cwd: record.cwd,
       modelId: record.modelId,
       ...(record.thinkingLevel ? { thinkingLevel: record.thinkingLevel } : {}),
+      ...(typeof record.title === "string" && record.title.trim() ? { title: record.title.trim() } : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -227,14 +234,71 @@ export class SessionStore {
       ...(typeof record.thinkingLevel === "string" && record.thinkingLevel
         ? { thinkingLevel: record.thinkingLevel }
         : {}),
+      ...(typeof record.title === "string" && record.title.trim() ? { title: record.title.trim() } : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
   }
 
+  list(options?: ListSessionsOptions): PersistedSessionRecord[] {
+    let entries: string[];
+    try {
+      entries = readdirSync(this.dir);
+    } catch (error) {
+      if (isErrnoException(error, "ENOENT")) {
+        return [];
+      }
+      throw error;
+    }
+
+    const cwdFilter = options?.cwd?.trim() ? resolve(options.cwd.trim()) : undefined;
+    const records: PersistedSessionRecord[] = [];
+
+    for (const entry of entries) {
+      if (!entry.endsWith(".json") || entry.startsWith(".")) {
+        continue;
+      }
+      const sessionId = entry.slice(0, -".json".length);
+      if (!isValidSessionId(sessionId)) {
+        continue;
+      }
+
+      let record: PersistedSessionRecord | null;
+      try {
+        record = this.load(sessionId);
+      } catch {
+        continue;
+      }
+      if (!record) {
+        continue;
+      }
+      if (cwdFilter && resolve(record.cwd) !== cwdFilter) {
+        continue;
+      }
+      records.push(record);
+    }
+
+    records.sort((a, b) => {
+      const aTime = Date.parse(a.updatedAt);
+      const bTime = Date.parse(b.updatedAt);
+      if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+        return bTime - aTime;
+      }
+      const lexical = b.updatedAt.localeCompare(a.updatedAt);
+      if (lexical !== 0) {
+        return lexical;
+      }
+      return a.sessionId.localeCompare(b.sessionId);
+    });
+
+    return records;
+  }
+
   update(
     sessionId: string,
-    patch: Partial<Pick<PersistedSessionRecord, "cwd" | "modelId" | "thinkingLevel" | "updatedAt">>,
+    patch: Partial<
+      Pick<PersistedSessionRecord, "cwd" | "modelId" | "thinkingLevel" | "title" | "updatedAt">
+    >,
   ): PersistedSessionRecord | null {
     const existing = this.load(sessionId);
     if (!existing) {

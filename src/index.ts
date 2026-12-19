@@ -24,7 +24,7 @@ function printHelp(): void {
       "",
       "Usage:",
       "  spore-acp            Start the ACP JSON-RPC server over stdio",
-      "  spore-acp --login    Authenticate with Spore ELP or Spore Cloud API",
+      "  spore-acp --login    Authenticate with Spore Desktop, ELP, or Spore Cloud API",
       "  spore-acp --version  Print version",
       "  spore-acp --help     Show this help",
       "",
