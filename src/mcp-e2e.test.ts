@@ -1,15 +1,19 @@
+import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { client, PROTOCOL_VERSION, type SessionUpdate } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSporeAgent } from "./agent.js";
 import { MCP_EXPOSURE_ENV_VAR } from "./mcp-config.js";
 import { PiRpcSession } from "./pi-bridge.js";
+import { SESSION_DIR_ENV_VAR } from "./session-store.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const DIST_BIN = join(ROOT, "dist", "index.js");
 const DIST_MCP_EXTENSION = join(ROOT, "dist", "mcp-extension.js");
 const PI_ENTRY = join(
   ROOT,
@@ -636,6 +640,107 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
         f.startsWith(".spore-acp-mcp-"),
       );
       expect(remainingMcpFiles).toEqual([]);
+    },
+    25_000,
+  );
+
+  it(
+    "cleans up 0o600 temp MCP config files when the spore-acp process receives SIGTERM",
+    async () => {
+      const homeDir = makeTempDir("spore-acp-sigterm-home-");
+      const sessionDir = makeTempDir("spore-acp-sigterm-sessions-");
+      const httpMcp = await startMockHttpMcpServer();
+      const mockSpore = await startMockSporeApi(() => ({ text: "ok" }));
+
+      const child = spawn(process.execPath, [DIST_BIN], {
+        env: {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          [SESSION_DIR_ENV_VAR]: sessionDir,
+          SPORE_API_KEY: "sk_spore_test_key",
+          SPORE_SERVER_URL: mockSpore.url,
+          TERM: "dumb",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (typeof parsed.id === "number") {
+          const waiter = waiters.get(parsed.id);
+          if (waiter) {
+            waiters.delete(parsed.id);
+            waiter(parsed);
+          }
+        }
+      });
+
+      const sendRpc = (id: number, method: string, params: Record<string, unknown>) =>
+        new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+          const timer = setTimeout(() => {
+            waiters.delete(id);
+            rejectMsg(new Error(`Timed out waiting for JSON-RPC response id=${id} (${method})`));
+          }, 15_000);
+          waiters.set(id, (msg) => {
+            clearTimeout(timer);
+            resolveMsg(msg);
+          });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        });
+
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolveExit) => {
+          child.once("exit", (code, signal) => resolveExit({ code, signal }));
+        },
+      );
+
+      try {
+        const initResp = await sendRpc(1, "initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "sigterm-test", version: "1.0.0" },
+          clientCapabilities: {},
+        });
+        expect(initResp.result).toBeDefined();
+
+        const sessionResp = await sendRpc(2, "session/new", {
+          cwd: homeDir,
+          mcpServers: [
+            {
+              type: "http",
+              name: "adj-slack",
+              url: httpMcp.url,
+              headers: [{ name: "Authorization", value: "Bearer sigterm-secret-token" }],
+            },
+          ],
+        });
+        expect(sessionResp.result).toBeDefined();
+
+        const mcpFilesBeforeSigterm = readdirSync(sessionDir).filter((f) =>
+          f.startsWith(".spore-acp-mcp-"),
+        );
+        expect(mcpFilesBeforeSigterm).toHaveLength(1);
+        if (process.platform !== "win32") {
+          const mode = statSync(join(sessionDir, mcpFilesBeforeSigterm[0])).mode & 0o777;
+          expect(mode).toBe(0o600);
+        }
+
+        child.kill("SIGTERM");
+        const exitResult = await exitPromise;
+        expect(exitResult.code).toBe(143);
+
+        const remainingMcpFiles = readdirSync(sessionDir).filter((f) =>
+          f.startsWith(".spore-acp-mcp-"),
+        );
+        expect(remainingMcpFiles).toEqual([]);
+      } finally {
+        rl.close();
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
     },
     25_000,
   );
