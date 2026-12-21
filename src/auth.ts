@@ -1,24 +1,40 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { loginViaBrowser, resolveAppUrl, type BrowserLoginOptions } from "./browser-auth.js";
+import { SessionStore } from "./session-store.js";
 
 export const DEFAULT_CLOUD_SERVER = "https://api.sporeintel.com";
 export const DEFAULT_ELP_URL = "http://127.0.0.1:18790";
 export const DEFAULT_DIRECT_URL = "http://127.0.0.1:18791";
 export const DAEMON_TOKEN_FILENAME = "daemon_token";
+export const PROXY_KEYS_FILENAME = "proxy_keys.json";
 export const DAEMON_TOKEN_PREFIX = "spore_daemon_";
+export const LOCAL_KEY_PREFIX = "sk_local_";
+export const ALLOW_PLAINTEXT_CLOUD_ENV_VAR = "SPORE_ALLOW_PLAINTEXT_CLOUD";
 export const SPORE_KEY_DASHBOARD_URL = "https://app.sporeintel.com/code";
 export const ELP_HEALTH_TIMEOUT_MS = 1500;
 export const DIRECT_HEALTH_TIMEOUT_MS = 1000;
 export const KEY_VALIDATE_TIMEOUT_MS = 10000;
 
+export const ELP_UNAVAILABLE_ERROR =
+  'Encrypted Local Proxy (http://127.0.0.1:18790) is unavailable, so Spore refused to fall back to plaintext cloud inference. Start and unlock ELP with "spore proxy start" or open Spore Desktop, or opt into explicit local-only mode with Spore Desktop DirectGateway (http://127.0.0.1:18791).';
+
+export const MISSING_SCOPED_INFERENCE_KEY_ERROR =
+  'Spore Desktop DirectGateway is running, but no scoped sk_local_ proxy key was found in proxy_keys.json. Spore ACP never exports daemon_token to child processes. Restart Spore Desktop or run "spore proxy start" to provision a scoped sk_local_ key.';
+
 export interface SporeConfig {
   serverUrl?: string;
   apiKey?: string;
 }
+
+export type AuthFailureReason =
+  | "unauthenticated"
+  | "elp_unavailable"
+  | "plaintext_cloud_blocked"
+  | "missing_scoped_inference_key";
 
 export interface AuthCheckResult {
   authenticated: boolean;
@@ -26,6 +42,9 @@ export interface AuthCheckResult {
   serverUrl?: string;
   isElp?: boolean;
   isDirectGateway?: boolean;
+  accountId?: string;
+  reason?: AuthFailureReason;
+  error?: string;
 }
 
 export interface CheckAuthAsyncOptions {
@@ -33,6 +52,21 @@ export interface CheckAuthAsyncOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
+}
+
+export function isPlaintextCloudAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[ALLOW_PLAINTEXT_CLOUD_ENV_VAR]?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+export function deriveAccountId(kind: "key" | "direct" | "user", material: string): string {
+  const prefix = kind === "user" ? "user" : kind === "direct" ? "local" : "acct";
+  const digest = createHash("sha256").update(`${kind}\0${material}`).digest("hex").slice(0, 24);
+  return `${prefix}_${digest}`;
+}
+
+export function plaintextCloudBlockedError(serverUrl: string): string {
+  return `Refused plaintext cloud connection to ${serverUrl}. Start Encrypted Local Proxy ("spore proxy start" or open Spore Desktop) and connect via ${DEFAULT_ELP_URL}, or use explicit local-only mode with Spore Desktop DirectGateway (${DEFAULT_DIRECT_URL}). Set ${ALLOW_PLAINTEXT_CLOUD_ENV_VAR}=1 only to opt into unencrypted cloud inference explicitly.`;
 }
 
 export function normalizeServerUrl(raw: string): string {
@@ -83,44 +117,63 @@ export function openaiBaseUrl(
   return isLocal ? `${root}/v1` : `${root}/api/v1`;
 }
 
+export function isValidLocalKey(key: string): boolean {
+  const trimmed = key.trim();
+  return trimmed.startsWith(LOCAL_KEY_PREFIX) && trimmed.length > LOCAL_KEY_PREFIX.length;
+}
+
 export function isValidApiKey(key: string): boolean {
   const trimmed = key.trim();
   return (
     (trimmed.startsWith("sk_spore_") && trimmed.length > "sk_spore_".length) ||
-    (trimmed.startsWith("sk_local_") && trimmed.length > "sk_local_".length)
+    isValidLocalKey(trimmed)
   );
 }
 
 export function redactApiKey(key: string): string {
   const trimmed = key.trim();
   if (trimmed.startsWith("sk_spore_")) return "sk_spore_****";
-  if (trimmed.startsWith("sk_local_")) return "sk_local_****";
+  if (trimmed.startsWith(LOCAL_KEY_PREFIX)) return "sk_local_****";
   if (trimmed.startsWith(DAEMON_TOKEN_PREFIX)) return `${DAEMON_TOKEN_PREFIX}****`;
   return "****";
 }
 
-export function getDaemonTokenPath(
+export function getSporeDataDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
   const dataDir = env.SPORE_DATA_DIR?.trim();
   if (dataDir) {
-    return join(dataDir, DAEMON_TOKEN_FILENAME);
+    return dataDir;
   }
   const home =
     platform === "win32"
       ? env.USERPROFILE?.trim() || env.HOME?.trim() || homedir()
       : env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   if (platform === "darwin") {
-    return join(home, "Library", "Application Support", "spore", DAEMON_TOKEN_FILENAME);
+    return join(home, "Library", "Application Support", "spore");
   }
   if (platform === "win32") {
     const appData = env.APPDATA?.trim() || join(home, "AppData", "Roaming");
-    return join(appData, "spore", DAEMON_TOKEN_FILENAME);
+    return join(appData, "spore");
   }
   const xdgConfig = env.XDG_CONFIG_HOME?.trim();
   const configDir = xdgConfig && isAbsolute(xdgConfig) ? xdgConfig : join(home, ".config");
-  return join(configDir, "spore", DAEMON_TOKEN_FILENAME);
+  return join(configDir, "spore");
+}
+
+export function getDaemonTokenPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return join(getSporeDataDir(env, platform), DAEMON_TOKEN_FILENAME);
+}
+
+export function getProxyKeysPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return join(getSporeDataDir(env, platform), PROXY_KEYS_FILENAME);
 }
 
 export function readLocalDaemonToken(
@@ -138,6 +191,31 @@ export function readLocalDaemonToken(
   }
   const envDirectToken = env.SPORE_DIRECT_TOKEN?.trim();
   return envDirectToken ? envDirectToken : null;
+}
+
+export function readScopedLocalInferenceKey(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const proxyKeysPath = getProxyKeysPath(env, platform);
+  try {
+    if (existsSync(proxyKeysPath)) {
+      const parsed = JSON.parse(readFileSync(proxyKeysPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const raw = (parsed as Record<string, unknown>).local_api_key;
+        if (typeof raw === "string" && isValidLocalKey(raw)) {
+          return raw.trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable proxy_keys.json and check SPORE_LOCAL_API_KEY.
+  }
+  const envLocalKey = env.SPORE_LOCAL_API_KEY?.trim();
+  if (envLocalKey && isValidLocalKey(envLocalKey)) {
+    return envLocalKey;
+  }
+  return null;
 }
 
 export function getConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -184,19 +262,27 @@ export function saveSporeConfigAtomic(config: SporeConfig, env: NodeJS.ProcessEn
 }
 
 export function checkAuth(env: NodeJS.ProcessEnv = process.env): AuthCheckResult {
+  const allowPlaintextCloud = isPlaintextCloudAllowed(env);
+
   const envKey = env.SPORE_API_KEY?.trim();
   if (envKey && isValidApiKey(envKey)) {
     const serverUrl = env.SPORE_SERVER_URL?.trim()
       ? normalizeServerUrl(env.SPORE_SERVER_URL)
-      : envKey.startsWith("sk_local_")
-        ? DEFAULT_ELP_URL
-        : DEFAULT_CLOUD_SERVER;
+      : DEFAULT_ELP_URL;
+    if (!isLoopbackUrl(serverUrl) && !allowPlaintextCloud) {
+      return {
+        authenticated: false,
+        reason: "plaintext_cloud_blocked",
+        error: plaintextCloudBlockedError(serverUrl),
+      };
+    }
     return {
       authenticated: true,
       source: "env",
       serverUrl,
       isElp: isElpUrl(serverUrl),
       isDirectGateway: isDirectGatewayUrl(serverUrl),
+      accountId: deriveAccountId("key", `${serverUrl}\0${envKey}`),
     };
   }
 
@@ -205,26 +291,37 @@ export function checkAuth(env: NodeJS.ProcessEnv = process.env): AuthCheckResult
   if (storedKey && isValidApiKey(storedKey)) {
     const serverUrl = config.serverUrl?.trim()
       ? normalizeServerUrl(config.serverUrl)
-      : storedKey.startsWith("sk_local_")
-        ? DEFAULT_ELP_URL
-        : DEFAULT_CLOUD_SERVER;
+      : DEFAULT_ELP_URL;
+    if (!isLoopbackUrl(serverUrl) && !allowPlaintextCloud) {
+      return {
+        authenticated: false,
+        reason: "plaintext_cloud_blocked",
+        error: plaintextCloudBlockedError(serverUrl),
+      };
+    }
     return {
       authenticated: true,
       source: "config",
       serverUrl,
       isElp: isElpUrl(serverUrl),
       isDirectGateway: isDirectGatewayUrl(serverUrl),
+      accountId: deriveAccountId("key", `${serverUrl}\0${storedKey}`),
     };
   }
 
-  return { authenticated: false };
+  return { authenticated: false, reason: "unauthenticated" };
 }
 
-export async function detectDirectGatewayHealth(options?: {
+interface DirectGatewayProbe {
+  healthy: boolean;
+  linked?: boolean;
+}
+
+async function probeDirectGateway(options?: {
   url?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
-}): Promise<boolean> {
+}): Promise<DirectGatewayProbe> {
   const base = normalizeServerUrl(options?.url ?? DEFAULT_DIRECT_URL);
   const timeoutMs = options?.timeoutMs ?? DIRECT_HEALTH_TIMEOUT_MS;
   const fetchImpl = options?.fetchImpl ?? fetch;
@@ -232,21 +329,91 @@ export async function detectDirectGatewayHealth(options?: {
     const res = await fetchImpl(`${base}/healthz`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return false;
+    if (!res.ok) return { healthy: false };
     const raw = (await res.text()).trim();
-    if (!raw) return true;
+    if (!raw) return { healthy: true };
     try {
       const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const record = parsed as Record<string, unknown>;
+        const linked = typeof record.linked === "boolean" ? record.linked : undefined;
         if ("ok" in record || "status" in record) {
-          return record.ok === true || record.status === "ok";
+          const healthy = record.ok === true || record.status === "ok";
+          return { healthy, linked };
         }
+        return { healthy: true, linked };
       }
-      return true;
+      return { healthy: true };
     } catch {
-      return true;
+      return { healthy: true };
     }
+  } catch {
+    return { healthy: false };
+  }
+}
+
+export async function detectDirectGatewayHealth(options?: {
+  url?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const result = await probeDirectGateway(options);
+  return result.healthy;
+}
+
+async function fetchDaemonLinkedUserId(options: {
+  directUrl: string;
+  daemonToken: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<string | null> {
+  const root = normalizeServerUrl(options.directUrl);
+  if (!isLoopbackUrl(root)) return null;
+  const timeoutMs = options.timeoutMs ?? DIRECT_HEALTH_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl(`${root}/v1/daemon/status`, {
+      headers: { Authorization: `Bearer ${options.daemonToken}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as Record<string, unknown>;
+    if (payload.linked === true && typeof payload.user_id === "string" && payload.user_id.trim()) {
+      return payload.user_id.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function notifyLocalDaemonReset(options?: {
+  directUrl?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<boolean> {
+  const env = options?.env ?? process.env;
+  const daemonToken = readLocalDaemonToken(env, options?.platform);
+  if (!daemonToken) return false;
+  const root = normalizeServerUrl(
+    options?.directUrl?.trim() || env.SPORE_DAEMON_URL?.trim() || DEFAULT_DIRECT_URL,
+  );
+  if (!isLoopbackUrl(root)) return false;
+  const timeoutMs = options?.timeoutMs ?? DIRECT_HEALTH_TIMEOUT_MS;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl(`${root}/v1/daemon/reset-account-state`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemonToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ keep_local_only: true }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return res.ok;
   } catch {
     return false;
   }
@@ -257,13 +424,44 @@ export async function checkAuthAsync(
   options?: CheckAuthAsyncOptions,
 ): Promise<AuthCheckResult> {
   const syncResult = checkAuth(env);
+  if (syncResult.reason === "plaintext_cloud_blocked") {
+    return syncResult;
+  }
   if (syncResult.authenticated) {
+    if (syncResult.isElp && syncResult.serverUrl) {
+      const elpHealthy = await detectElpHealth({
+        url: syncResult.serverUrl,
+        timeoutMs: options?.timeoutMs,
+        fetchImpl: options?.fetchImpl,
+      });
+      if (!elpHealthy) {
+        return {
+          authenticated: false,
+          reason: "elp_unavailable",
+          error: ELP_UNAVAILABLE_ERROR,
+        };
+      }
+    } else if (syncResult.isDirectGateway && syncResult.serverUrl) {
+      const directHealthy = await detectDirectGatewayHealth({
+        url: syncResult.serverUrl,
+        timeoutMs: options?.timeoutMs,
+        fetchImpl: options?.fetchImpl,
+      });
+      if (!directHealthy) {
+        return {
+          authenticated: false,
+          reason: "unauthenticated",
+          error: `Spore Desktop DirectGateway is not reachable at ${syncResult.serverUrl}. Open Spore Desktop or run "spore start --daemon".`,
+        };
+      }
+    }
     return syncResult;
   }
 
+  const scopedInferenceKey = readScopedLocalInferenceKey(env, options?.platform);
   const daemonToken = readLocalDaemonToken(env, options?.platform);
-  if (!daemonToken) {
-    return { authenticated: false };
+  if (!scopedInferenceKey && !daemonToken) {
+    return { authenticated: false, reason: "unauthenticated" };
   }
 
   const config = loadSporeConfig(env);
@@ -280,13 +478,38 @@ export async function checkAuthAsync(
       configDirectUrl ||
       DEFAULT_DIRECT_URL,
   );
-  const healthy = await detectDirectGatewayHealth({
+  if (!isLoopbackUrl(directUrl)) {
+    return { authenticated: false, reason: "unauthenticated" };
+  }
+
+  const probe = await probeDirectGateway({
     url: directUrl,
     timeoutMs: options?.timeoutMs,
     fetchImpl: options?.fetchImpl,
   });
-  if (!healthy) {
-    return { authenticated: false };
+  if (!probe.healthy) {
+    return { authenticated: false, reason: "unauthenticated" };
+  }
+
+  if (!scopedInferenceKey) {
+    return {
+      authenticated: false,
+      reason: "missing_scoped_inference_key",
+      error: MISSING_SCOPED_INFERENCE_KEY_ERROR,
+    };
+  }
+
+  let accountId = deriveAccountId("direct", `${directUrl}\0${scopedInferenceKey}`);
+  if (probe.linked === true && daemonToken) {
+    const userId = await fetchDaemonLinkedUserId({
+      directUrl,
+      daemonToken,
+      timeoutMs: options?.timeoutMs,
+      fetchImpl: options?.fetchImpl,
+    });
+    if (userId) {
+      accountId = deriveAccountId("user", userId);
+    }
   }
 
   return {
@@ -295,6 +518,7 @@ export async function checkAuthAsync(
     serverUrl: directUrl,
     isElp: false,
     isDirectGateway: true,
+    accountId,
   };
 }
 
@@ -366,9 +590,57 @@ export interface TerminalLoginOptions {
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   env?: NodeJS.ProcessEnv;
+  sessionDir?: string;
   fetchImpl?: typeof fetch;
   browserLogin?: (options?: BrowserLoginOptions) => Promise<string>;
   signal?: AbortSignal;
+}
+
+export interface TerminalLogoutOptions {
+  output?: NodeJS.WritableStream;
+  env?: NodeJS.ProcessEnv;
+  sessionDir?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export async function runTerminalLogout(options: TerminalLogoutOptions = {}): Promise<boolean> {
+  const output = options.output ?? process.stderr;
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const write = (line: string) => {
+    output.write(`${line}\n`);
+  };
+
+  const config = loadSporeConfig(env);
+  const configDirectUrl =
+    config.serverUrl?.trim() && isLoopbackUrl(config.serverUrl) && !isElpUrl(config.serverUrl)
+      ? config.serverUrl.trim()
+      : undefined;
+  const directUrl = normalizeServerUrl(
+    env.SPORE_DAEMON_URL?.trim() || configDirectUrl || DEFAULT_DIRECT_URL,
+  );
+
+  const daemonReset = await notifyLocalDaemonReset({
+    directUrl,
+    env,
+    fetchImpl,
+  });
+  saveSporeConfigAtomic({}, env);
+  const store = new SessionStore({ dir: options.sessionDir, env });
+  const pruned = store.pruneAll();
+
+  if (env.SPORE_API_KEY?.trim()) {
+    write(
+      `Cleared saved Spore credentials and pruned ${pruned} session entries, but SPORE_API_KEY is still set in your environment.`,
+    );
+  } else if (daemonReset) {
+    write(
+      `Signed out of Spore, reset local daemon account state, and pruned ${pruned} persisted session entries.`,
+    );
+  } else {
+    write(`Signed out of Spore and pruned ${pruned} persisted session entries.`);
+  }
+  return true;
 }
 
 export async function runTerminalLogin(options: TerminalLoginOptions = {}): Promise<boolean> {
@@ -376,16 +648,19 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
   const output = options.output ?? process.stderr;
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const allowPlaintextCloud = isPlaintextCloudAllowed(env);
 
   const write = (line: string) => {
     output.write(`${line}\n`);
   };
 
   const directUrl = normalizeServerUrl(env.SPORE_DAEMON_URL?.trim() || DEFAULT_DIRECT_URL);
-  const [directHealthy, elpHealthy] = await Promise.all([
-    detectDirectGatewayHealth({ url: directUrl, fetchImpl }),
+  const [directProbe, elpHealthy] = await Promise.all([
+    probeDirectGateway({ url: directUrl, fetchImpl }),
     detectElpHealth({ fetchImpl }),
   ]);
+  const directHealthy = directProbe.healthy;
+  const scopedInferenceKey = readScopedLocalInferenceKey(env);
   const daemonToken = readLocalDaemonToken(env);
 
   write("Sign in to Spore");
@@ -394,7 +669,9 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
     `1) Spore Desktop Local Daemon (${directUrl}/v1) [${directHealthy ? "running" : "not detected"}]`,
   );
   write(`2) Encrypted Local Proxy (${DEFAULT_ELP_URL}/v1) [${elpHealthy ? "running" : "not detected"}]`);
-  write(`3) Spore Cloud API (${DEFAULT_CLOUD_SERVER}/api/v1)`);
+  if (allowPlaintextCloud) {
+    write(`3) Spore Cloud API (${DEFAULT_CLOUD_SERVER}/api/v1) [plaintext opt-in]`);
+  }
   if (!directHealthy && !elpHealthy) {
     write('Tip: Open Spore Desktop or run "spore start" to enable local zero-login inference.');
   }
@@ -434,12 +711,18 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
   };
 
   try {
-    const defaultChoice = directHealthy && daemonToken ? "1" : elpHealthy ? "2" : "3";
-    const choiceRaw = (await ask(`Choose connection [1/2/3] (default ${defaultChoice}): `)).trim();
+    const defaultChoice = directHealthy && scopedInferenceKey ? "1" : "2";
+    const promptChoices = allowPlaintextCloud ? "[1/2/3]" : "[1/2]";
+    const choiceRaw = (await ask(`Choose connection ${promptChoices} (default ${defaultChoice}): `)).trim();
     const choice = choiceRaw || defaultChoice;
 
     if (choice !== "1" && choice !== "2" && choice !== "3") {
-      write("Invalid selection. Expected 1, 2, or 3.");
+      write(allowPlaintextCloud ? "Invalid selection. Expected 1, 2, or 3." : "Invalid selection. Expected 1 or 2.");
+      return false;
+    }
+
+    if (choice === "3" && !allowPlaintextCloud) {
+      write(plaintextCloudBlockedError(DEFAULT_CLOUD_SERVER));
       return false;
     }
 
@@ -450,16 +733,24 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
         );
         return false;
       }
-      if (!daemonToken) {
-        write(
-          "Spore Desktop Local Daemon is running, but no local daemon token was found. Restart Spore Desktop and try again.",
-        );
+      if (!scopedInferenceKey) {
+        write(MISSING_SCOPED_INFERENCE_KEY_ERROR);
         return false;
       }
       const directBaseUrl = openaiBaseUrl(directUrl, true);
       write(`Connecting to Spore Desktop Local Daemon at ${directBaseUrl}...`);
-      const { modelCount } = await validateSporeKey(directBaseUrl, daemonToken, { fetchImpl });
+      const { modelCount } = await validateSporeKey(directBaseUrl, scopedInferenceKey, { fetchImpl });
       saveSporeConfigAtomic({ serverUrl: directUrl }, env);
+
+      let nextAccountId = deriveAccountId("direct", `${directUrl}\0${scopedInferenceKey}`);
+      if (directProbe.linked === true && daemonToken) {
+        const userId = await fetchDaemonLinkedUserId({ directUrl, daemonToken, fetchImpl });
+        if (userId) {
+          nextAccountId = deriveAccountId("user", userId);
+        }
+      }
+      new SessionStore({ dir: options.sessionDir, env }).pruneOtherAccounts(nextAccountId);
+
       write(
         `Connected to Spore Desktop Local Daemon (${directBaseUrl}, ${modelCount} models available). Zero-login auto-connect is active.`,
       );
@@ -467,6 +758,11 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
     }
 
     const useElp = choice === "2";
+    if (useElp && !elpHealthy) {
+      write(ELP_UNAVAILABLE_ERROR);
+      return false;
+    }
+
     const serverUrl = useElp ? DEFAULT_ELP_URL : DEFAULT_CLOUD_SERVER;
     const baseUrl = openaiBaseUrl(serverUrl, useElp);
 
@@ -476,7 +772,7 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
       write(
         `Find your local proxy key in Spore Node -> Encrypted Local Proxy (or run "spore proxy key"), or use a Spore API key from ${SPORE_KEY_DASHBOARD_URL}.`,
       );
-      write("Paste your local proxy key (starts with sk_local_).");
+      write("Paste your local proxy key (starts with sk_local_) or Spore API key (sk_spore_).");
       apiKey = (await ask("API key: ")).trim();
     } else {
       const appUrl = resolveAppUrl(undefined, env);
@@ -517,8 +813,8 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
       return false;
     }
 
-    if (useElp && !apiKey.startsWith("sk_local_")) {
-      write(`Expected a local proxy key starting with sk_local_ (got ${redactApiKey(apiKey)}).`);
+    if (useElp && !isValidApiKey(apiKey)) {
+      write(`Expected a local proxy key (sk_local_) or Spore API key (sk_spore_), got ${redactApiKey(apiKey)}.`);
       return false;
     }
     if (!useElp && !apiKey.startsWith("sk_spore_")) {
@@ -534,6 +830,8 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
     const { modelCount } = await validateSporeKey(baseUrl, apiKey, { fetchImpl });
 
     const savedPath = saveSporeConfigAtomic({ serverUrl, apiKey }, env);
+    const nextAccountId = deriveAccountId("key", `${serverUrl}\0${apiKey}`);
+    new SessionStore({ dir: options.sessionDir, env }).pruneOtherAccounts(nextAccountId);
     write(`Saved credentials (${redactApiKey(apiKey)}) to ${savedPath} (${modelCount} models available).`);
     return true;
   } catch (err) {

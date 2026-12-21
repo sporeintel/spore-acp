@@ -10,7 +10,12 @@ import {
   formatModelLabel,
   TERMINAL_AUTH_METHOD_ID,
 } from "./agent.js";
-import { DAEMON_TOKEN_FILENAME, DEFAULT_DIRECT_URL, saveSporeConfigAtomic } from "./auth.js";
+import {
+  DAEMON_TOKEN_FILENAME,
+  DEFAULT_DIRECT_URL,
+  PROXY_KEYS_FILENAME,
+  saveSporeConfigAtomic,
+} from "./auth.js";
 import type { PiMcpServerEntry } from "./mcp-config.js";
 import {
   buildPiRpcArgs,
@@ -687,7 +692,10 @@ describe("Spore ACP agent", () => {
         ]);
 
         // Session metadata on disk must NOT persist secret headers or env tokens.
-        const rawMeta = readFileSync(join(sessionDir, `${sessionId}.json`), "utf8");
+        const rawMeta = readFileSync(
+          new SessionStore({ dir: sessionDir }).forAccount("default_env").getMetadataPath(sessionId),
+          "utf8",
+        );
         expect(rawMeta).not.toContain("top-secret-slack-token");
         expect(rawMeta).not.toContain("top-secret-env-value");
         expect(rawMeta).not.toContain("adj-slack");
@@ -852,7 +860,7 @@ describe("Spore ACP agent", () => {
 
   it("supports ACP session/list with cwd filtering, updatedAt ordering, titles, and corrupt-file resilience", async () => {
     const sessionDir = makeSessionDir();
-    const store = new SessionStore({ dir: sessionDir });
+    const store = new SessionStore({ dir: sessionDir, accountId: "default_env" });
 
     const s1File = store.ensureSessionFile("sess-alpha");
     store.save({
@@ -876,7 +884,7 @@ describe("Spore ACP agent", () => {
       updatedAt: "2026-01-02T05:00:00.000Z",
     });
 
-    writeFileSync(join(sessionDir, "broken.json"), "not-json", "utf8");
+    writeFileSync(join(store.getDir(), "broken.json"), "not-json", "utf8");
 
     const agentApp = createSporeAgent({
       scriptPath: "/abs/spore-acp/dist/index.js",
@@ -936,15 +944,20 @@ describe("Spore ACP agent", () => {
       });
   });
 
-  it("auto-authenticates with a live Spore Desktop DirectGateway and rejects stale daemon_token files", async () => {
+  it("W2-P1-20: scopes DirectGateway child env to sk_local_ (never exporting daemon_token) and rejects daemon_token-only setups", async () => {
     const tempHome = makeSessionDir();
     const sessionDir = makeSessionDir();
     const dataDir = join(tempHome, "spore-data");
     mkdirSync(dataDir, { recursive: true });
     const daemonToken = "spore_daemon_auto_connect_secret";
+    const scopedLocalKey = "sk_local_scoped_child_key_123";
     writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), `${daemonToken}\n`, "utf8");
 
-    const env: NodeJS.ProcessEnv = { HOME: tempHome, SPORE_DATA_DIR: dataDir };
+    const env: NodeJS.ProcessEnv = {
+      HOME: tempHome,
+      SPORE_DATA_DIR: dataDir,
+      SPORE_DIRECT_TOKEN: daemonToken,
+    };
 
     // Case 1: Stale daemon_token file when DirectGateway is NOT running -> unauthenticated.
     const downAgent = createSporeAgent({
@@ -969,10 +982,46 @@ describe("Spore ACP agent", () => {
         await expect(
           ctx.request("session/new", { cwd: tempHome, mcpServers: [] }),
         ).rejects.toMatchObject({ code: -32000 });
+        await expect(ctx.request("session/list", {})).rejects.toMatchObject({ code: -32000 });
       });
 
-    // Case 2: Live DirectGateway -> zero-login authenticated and session receives DirectGateway env.
+    // Case 1b: Live DirectGateway with daemon_token ONLY (no proxy_keys.json sk_local_) -> fails closed!
+    const daemonOnlyAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async (url) => {
+        expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
+        return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      createPiSession: () => new MockPiSession(),
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(daemonOnlyAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        await expect(
+          ctx.request("session/new", { cwd: tempHome, mcpServers: [] }),
+        ).rejects.toMatchObject({ code: -32000 });
+      });
+
+    // Provision scoped sk_local_ in proxy_keys.json.
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: scopedLocalKey }),
+      "utf8",
+    );
+
+    // Case 2: Live DirectGateway -> zero-login authenticated and child receives sk_local_, NEVER daemon_token.
     let receivedEnv: NodeJS.ProcessEnv | undefined;
+    let createdSessionFile = "";
     const liveAgent = createSporeAgent({
       scriptPath: "/abs/spore-acp/dist/index.js",
       sessionDir,
@@ -986,6 +1035,7 @@ describe("Spore ACP agent", () => {
       },
       createPiSession: (_cwd, sessionEnv, ctx) => {
         receivedEnv = sessionEnv;
+        createdSessionFile = ctx.sessionFile;
         return new MockPiSession({ sessionFile: ctx.sessionFile });
       },
     });
@@ -1004,16 +1054,22 @@ describe("Spore ACP agent", () => {
         expect(receivedEnv?.SPORE_SERVER_URL).toBe(DEFAULT_DIRECT_URL);
         expect(receivedEnv?.SPORE_DAEMON_URL).toBe(DEFAULT_DIRECT_URL);
         expect(receivedEnv?.SPORE_DIRECT_GATEWAY).toBe("1");
-        expect(receivedEnv?.SPORE_API_KEY).toBe(daemonToken);
-        // Caller env is never mutated and daemon_token is never persisted in session metadata.
+        expect(receivedEnv?.SPORE_API_KEY).toBe(scopedLocalKey);
+        expect(receivedEnv?.SPORE_API_KEY).not.toBe(daemonToken);
+        expect(receivedEnv?.SPORE_DIRECT_TOKEN).toBeUndefined();
+        // Caller env is never mutated and neither daemon_token nor scoped key is persisted in session metadata.
         expect(env.SPORE_API_KEY).toBeUndefined();
         expect(env.SPORE_DIRECT_GATEWAY).toBeUndefined();
         expect(env.SPORE_DAEMON_URL).toBeUndefined();
-        const rawMeta = readFileSync(join(sessionDir, `${created.sessionId}.json`), "utf8");
+        const rawMeta = readFileSync(
+          join(dirname(createdSessionFile), `${created.sessionId}.json`),
+          "utf8",
+        );
         expect(rawMeta).not.toContain(daemonToken);
+        expect(rawMeta).not.toContain(scopedLocalKey);
       });
 
-    // Case 3: Custom loopback DirectGateway port saved in spore.json signals SPORE_DIRECT_GATEWAY=1 + SPORE_DAEMON_URL.
+    // Case 3: Custom loopback DirectGateway port saved in spore.json uses scoped sk_local_.
     const customPortUrl = "http://127.0.0.1:28791";
     saveSporeConfigAtomic({ serverUrl: customPortUrl }, env);
     let customReceivedEnv: NodeJS.ProcessEnv | undefined;
@@ -1045,7 +1101,103 @@ describe("Spore ACP agent", () => {
         expect(customReceivedEnv?.SPORE_SERVER_URL).toBe(customPortUrl);
         expect(customReceivedEnv?.SPORE_DAEMON_URL).toBe(customPortUrl);
         expect(customReceivedEnv?.SPORE_DIRECT_GATEWAY).toBe("1");
-        expect(customReceivedEnv?.SPORE_API_KEY).toBe(daemonToken);
+        expect(customReceivedEnv?.SPORE_API_KEY).toBe(scopedLocalKey);
+        expect(customReceivedEnv?.SPORE_DIRECT_TOKEN).toBeUndefined();
+      });
+  });
+
+  it("W2-P1-20: gates session/list and session/prompt on ensureAuthenticated and prunes cross-account sessions on switch and logout", async () => {
+    const sessionDir = makeSessionDir();
+    let currentAuth: { authenticated: boolean; source?: "env"; accountId?: string; reason?: "unauthenticated" } = {
+      authenticated: false,
+      reason: "unauthenticated",
+    };
+    const createdPis: MockPiSession[] = [];
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => currentAuth,
+      createPiSession: (_cwd, _env, ctx) => {
+        const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+        createdPis.push(pi);
+        return pi;
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        // Unauthenticated session/list and session/prompt fail with AUTH_REQUIRED (-32000).
+        await expect(ctx.request("session/list", {})).rejects.toMatchObject({ code: -32000 });
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: "any-session",
+            prompt: [{ type: "text", text: "hi" }],
+          }),
+        ).rejects.toMatchObject({ code: -32000 });
+
+        // Account A creates a session and runs a prompt.
+        currentAuth = { authenticated: true, source: "env", accountId: "user_alice" };
+        const aliceCreated = await ctx.request("session/new", {
+          cwd: "/workspace/shared",
+          mcpServers: [],
+        });
+        await ctx.request("session/prompt", {
+          sessionId: aliceCreated.sessionId,
+          prompt: [{ type: "text", text: "Alice private prompt" }],
+        });
+        const aliceList = await ctx.request("session/list", {});
+        expect(aliceList.sessions.map((s) => s.sessionId)).toEqual([aliceCreated.sessionId]);
+
+        // Switching to Account B stops Alice's Pi process, prunes Alice's persisted sessions,
+        // and blocks Account B from listing, prompting, or loading Alice's session.
+        currentAuth = { authenticated: true, source: "env", accountId: "user_bob" };
+        const bobList = await ctx.request("session/list", {});
+        expect(bobList.sessions).toEqual([]);
+        expect(createdPis[0]?.stopped).toBe(true);
+
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: aliceCreated.sessionId,
+            prompt: [{ type: "text", text: "Steal Alice session" }],
+          }),
+        ).rejects.toMatchObject({ code: -32002 });
+
+        await expect(
+          ctx.request("session/load", {
+            sessionId: aliceCreated.sessionId,
+            cwd: "/workspace/shared",
+            mcpServers: [],
+          }),
+        ).rejects.toMatchObject({ code: -32002 });
+
+        // Bob creates a session, then logs out -> session/prompt fails closed and Bob's sessions are pruned.
+        const bobCreated = await ctx.request("session/new", {
+          cwd: "/workspace/shared",
+          mcpServers: [],
+        });
+        expect((await ctx.request("session/list", {})).sessions.map((s) => s.sessionId)).toEqual([
+          bobCreated.sessionId,
+        ]);
+
+        currentAuth = { authenticated: false, reason: "unauthenticated" };
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: bobCreated.sessionId,
+            prompt: [{ type: "text", text: "After logout" }],
+          }),
+        ).rejects.toMatchObject({ code: -32000 });
+        expect(createdPis[1]?.stopped).toBe(true);
+
+        // Even if Bob signs back in later, sessions pruned on logout do not linger on disk.
+        currentAuth = { authenticated: true, source: "env", accountId: "user_bob" };
+        expect((await ctx.request("session/list", {})).sessions).toEqual([]);
       });
   });
 });

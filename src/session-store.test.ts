@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import {
   InvalidSessionIdError,
   isValidSessionId,
   resolveSessionDir,
+  sanitizeAccountScope,
   SESSION_DIR_ENV_VAR,
   SessionStore,
 } from "./session-store.js";
@@ -210,5 +211,72 @@ describe("SessionStore", () => {
     expect(filteredB.map((r) => r.sessionId)).toEqual(["session-newest"]);
 
     expect(store.list({ cwd: "/Users/dev/other" })).toEqual([]);
+  });
+
+  it("W2-P1-20: scopes sessions per account with 0700/0600 permissions and prunes cross-account and legacy sessions", () => {
+    const parent = makeTempDir();
+    const baseDir = join(parent, "acp-sessions");
+    const rootStore = new SessionStore({ dir: baseDir });
+
+    const aliceScope = sanitizeAccountScope("user-alice@example.com");
+    const bobScope = sanitizeAccountScope("user-bob@example.com");
+    expect(aliceScope).toMatch(/^acct_[0-9a-f]{24}$/);
+    expect(aliceScope).not.toBe(bobScope);
+
+    const aliceStore = rootStore.forAccount("user-alice@example.com");
+    const bobStore = rootStore.forAccount("user-bob@example.com");
+
+    const aliceFile = aliceStore.ensureSessionFile("alice-sess");
+    aliceStore.save({
+      sessionId: "alice-sess",
+      sessionFile: aliceFile,
+      cwd: "/tmp/a",
+      modelId: "m1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    const bobFile = bobStore.ensureSessionFile("bob-sess");
+    bobStore.save({
+      sessionId: "bob-sess",
+      sessionFile: bobFile,
+      cwd: "/tmp/b",
+      modelId: "m1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    // Legacy unscoped files directly in baseDir
+    writeFileSync(join(baseDir, "legacy-unscoped.json"), "{}", "utf8");
+    writeFileSync(join(baseDir, "legacy-unscoped.jsonl"), "", "utf8");
+
+    if (process.platform !== "win32") {
+      // Tighten permissions even if existing file had loose mode.
+      chmodSync(aliceFile, 0o644);
+      aliceStore.ensureSessionFile("alice-sess");
+      expect(statSync(baseDir).mode & 0o777).toBe(0o700);
+      expect(statSync(aliceStore.getDir()).mode & 0o777).toBe(0o700);
+      expect(statSync(aliceFile).mode & 0o777).toBe(0o600);
+      expect(statSync(aliceStore.getMetadataPath("alice-sess")).mode & 0o777).toBe(0o600);
+    }
+
+    // Strict cross-account isolation on list and load.
+    expect(aliceStore.list().map((r) => r.sessionId)).toEqual(["alice-sess"]);
+    expect(bobStore.list().map((r) => r.sessionId)).toEqual(["bob-sess"]);
+    expect(aliceStore.load("bob-sess")).toBeNull();
+    expect(bobStore.load("alice-sess")).toBeNull();
+
+    // Switching to Bob prunes Alice's directory and legacy unscoped files while keeping Bob's sessions.
+    const removedOther = rootStore.pruneOtherAccounts("user-bob@example.com");
+    expect(removedOther).toBeGreaterThanOrEqual(3);
+    expect(existsSync(aliceStore.getDir())).toBe(false);
+    expect(existsSync(join(baseDir, "legacy-unscoped.json"))).toBe(false);
+    expect(bobStore.list().map((r) => r.sessionId)).toEqual(["bob-sess"]);
+
+    // Logout prunes all remaining persisted sessions.
+    const removedAll = rootStore.pruneAll();
+    expect(removedAll).toBe(1);
+    expect(bobStore.list()).toEqual([]);
+    expect(readdirSync(baseDir)).toEqual([]);
   });
 });

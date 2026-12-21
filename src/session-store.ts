@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -15,12 +17,14 @@ import { join, resolve, sep } from "node:path";
 
 export const SESSION_DIR_ENV_VAR = "SPORE_ACP_SESSION_DIR";
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const CANONICAL_SCOPE_RE = /^(?:(?:acct|user|local)_[0-9a-f]{24}|[a-z0-9][a-z0-9_-]{0,31})$/;
 
 export interface PersistedSessionRecord {
   sessionId: string;
   sessionFile: string;
   cwd: string;
   modelId: string;
+  accountId?: string;
   thinkingLevel?: string;
   title?: string;
   createdAt: string;
@@ -29,11 +33,25 @@ export interface PersistedSessionRecord {
 
 export interface ListSessionsOptions {
   cwd?: string;
+  accountId?: string;
 }
 
 export interface SessionStoreOptions {
   dir?: string;
   env?: NodeJS.ProcessEnv;
+  accountId?: string;
+}
+
+export function sanitizeAccountScope(accountId: string): string {
+  const trimmed = accountId.trim();
+  if (!trimmed) {
+    throw new Error("Account scope must be a non-empty string.");
+  }
+  if (CANONICAL_SCOPE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const digest = createHash("sha256").update(trimmed).digest("hex").slice(0, 24);
+  return `acct_${digest}`;
 }
 
 export class InvalidSessionIdError extends Error {
@@ -83,22 +101,57 @@ function isPathInsideDir(baseDir: string, candidatePath: string): boolean {
 }
 
 export class SessionStore {
+  private readonly baseDir: string;
+  private readonly accountId?: string;
   private readonly dir: string;
 
   constructor(options: SessionStoreOptions = {}) {
-    this.dir = resolve(options.dir ?? resolveSessionDir(options.env));
+    this.baseDir = resolve(options.dir ?? resolveSessionDir(options.env));
+    if (options.accountId?.trim()) {
+      this.accountId = sanitizeAccountScope(options.accountId);
+      const scopedDir = resolve(this.baseDir, this.accountId);
+      if (!isPathInsideDir(this.baseDir, scopedDir)) {
+        throw new Error(`Invalid account scope: ${options.accountId}`);
+      }
+      this.dir = scopedDir;
+    } else {
+      this.dir = this.baseDir;
+    }
+  }
+
+  getBaseDir(): string {
+    return this.baseDir;
+  }
+
+  getAccountId(): string | undefined {
+    return this.accountId;
   }
 
   getDir(): string {
     return this.dir;
   }
 
+  forAccount(accountId: string): SessionStore {
+    return new SessionStore({
+      dir: this.baseDir,
+      accountId,
+    });
+  }
+
   ensureDir(): string {
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
     try {
-      chmodSync(this.dir, 0o700);
+      chmodSync(this.baseDir, 0o700);
     } catch {
       // Ignore chmod errors on filesystems that do not support POSIX modes.
+    }
+    if (this.dir !== this.baseDir) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(this.dir, 0o700);
+      } catch {
+        // Ignore chmod errors on filesystems that do not support POSIX modes.
+      }
     }
     return this.dir;
   }
@@ -127,15 +180,15 @@ export class SessionStore {
     try {
       const fd = openSync(sessionFile, "wx", 0o600);
       closeSync(fd);
-      try {
-        chmodSync(sessionFile, 0o600);
-      } catch {
-        // Ignore chmod errors on filesystems that do not support POSIX modes.
-      }
     } catch (error) {
       if (!isErrnoException(error, "EEXIST")) {
         throw error;
       }
+    }
+    try {
+      chmodSync(sessionFile, 0o600);
+    } catch {
+      // Ignore chmod errors on filesystems that do not support POSIX modes.
     }
     return sessionFile;
   }
@@ -149,12 +202,23 @@ export class SessionStore {
     if (!isPathInsideDir(this.dir, sessionFile)) {
       throw new InvalidSessionIdError(record.sessionId);
     }
+    if (existsSync(sessionFile)) {
+      try {
+        chmodSync(sessionFile, 0o600);
+      } catch {
+        // Ignore chmod errors on filesystems that do not support POSIX modes.
+      }
+    }
+
+    const effectiveAccountId =
+      this.accountId ?? (record.accountId?.trim() ? sanitizeAccountScope(record.accountId) : undefined);
 
     const normalized: PersistedSessionRecord = {
       sessionId: record.sessionId,
       sessionFile,
       cwd: record.cwd,
       modelId: record.modelId,
+      ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
       ...(record.thinkingLevel ? { thinkingLevel: record.thinkingLevel } : {}),
       ...(typeof record.title === "string" && record.title.trim() ? { title: record.title.trim() } : {}),
       createdAt: record.createdAt,
@@ -221,6 +285,14 @@ export class SessionStore {
       return null;
     }
 
+    const recordAccountId =
+      typeof record.accountId === "string" && record.accountId.trim()
+        ? sanitizeAccountScope(record.accountId)
+        : undefined;
+    if (this.accountId && recordAccountId !== this.accountId) {
+      return null;
+    }
+
     const resolvedSessionFile = resolve(record.sessionFile);
     if (!isPathInsideDir(this.dir, resolvedSessionFile)) {
       return null;
@@ -231,6 +303,7 @@ export class SessionStore {
       sessionFile: resolvedSessionFile,
       cwd: record.cwd,
       modelId: record.modelId,
+      ...(recordAccountId ? { accountId: recordAccountId } : {}),
       ...(typeof record.thinkingLevel === "string" && record.thinkingLevel
         ? { thinkingLevel: record.thinkingLevel }
         : {}),
@@ -241,6 +314,16 @@ export class SessionStore {
   }
 
   list(options?: ListSessionsOptions): PersistedSessionRecord[] {
+    if (options?.accountId?.trim()) {
+      const requestedScope = sanitizeAccountScope(options.accountId);
+      if (this.accountId && this.accountId !== requestedScope) {
+        return [];
+      }
+      if (!this.accountId) {
+        return this.forAccount(requestedScope).list({ cwd: options.cwd });
+      }
+    }
+
     let entries: string[];
     try {
       entries = readdirSync(this.dir);
@@ -292,6 +375,64 @@ export class SessionStore {
     });
 
     return records;
+  }
+
+  pruneOtherAccounts(activeAccountId: string): number {
+    const activeScope = sanitizeAccountScope(activeAccountId);
+    let entries: string[];
+    try {
+      entries = readdirSync(this.baseDir);
+    } catch (error) {
+      if (isErrnoException(error, "ENOENT")) {
+        return 0;
+      }
+      throw error;
+    }
+
+    let removed = 0;
+    for (const entry of entries) {
+      if (entry === activeScope) {
+        continue;
+      }
+      const entryPath = resolve(this.baseDir, entry);
+      if (!isPathInsideDir(this.baseDir, entryPath)) {
+        continue;
+      }
+      try {
+        rmSync(entryPath, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // Best-effort pruning of stale/cross-account entries.
+      }
+    }
+    return removed;
+  }
+
+  pruneAll(): number {
+    let entries: string[];
+    try {
+      entries = readdirSync(this.baseDir);
+    } catch (error) {
+      if (isErrnoException(error, "ENOENT")) {
+        return 0;
+      }
+      throw error;
+    }
+
+    let removed = 0;
+    for (const entry of entries) {
+      const entryPath = resolve(this.baseDir, entry);
+      if (!isPathInsideDir(this.baseDir, entryPath)) {
+        continue;
+      }
+      try {
+        rmSync(entryPath, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // Best-effort pruning during logout.
+      }
+    }
+    return removed;
   }
 
   update(

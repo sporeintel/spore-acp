@@ -29,6 +29,19 @@ const PI_SPORE_EXTENSION = join(ROOT, "node_modules", "pi-spore", "extensions", 
 const tempDirs: string[] = [];
 const openServers: Server[] = [];
 
+function findMcpFiles(rootDir: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    const full = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...findMcpFiles(full));
+    } else if (entry.name.startsWith(".spore-acp-mcp-")) {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
@@ -492,13 +505,11 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
           ],
         });
 
-        // Verify a 0o600 MCP config file was created inside the private session directory.
-        const mcpFilesDuringSession = readdirSync(sessionDir).filter((f) =>
-          f.startsWith(".spore-acp-mcp-"),
-        );
+        // Verify a 0o600 MCP config file was created inside the private account-scoped session directory.
+        const mcpFilesDuringSession = findMcpFiles(sessionDir);
         expect(mcpFilesDuringSession).toHaveLength(1);
         if (process.platform !== "win32") {
-          const mode = statSync(join(sessionDir, mcpFilesDuringSession[0])).mode & 0o777;
+          const mode = statSync(mcpFilesDuringSession[0]).mode & 0o777;
           expect(mode).toBe(0o600);
         }
 
@@ -546,9 +557,7 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
       });
 
       // Verify the secret 0o600 MCP config file was cleaned up when the session stopped.
-      const remainingMcpFiles = readdirSync(sessionDir).filter((f) =>
-        f.startsWith(".spore-acp-mcp-"),
-      );
+      const remainingMcpFiles = findMcpFiles(sessionDir);
       expect(remainingMcpFiles).toEqual([]);
     },
     25_000,
@@ -636,9 +645,7 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
         expect(toolCalls.map((u) => u.name)).toEqual(["mcp__adj_slack__echo"]);
       });
 
-      const remainingMcpFiles = readdirSync(sessionDir).filter((f) =>
-        f.startsWith(".spore-acp-mcp-"),
-      );
+      const remainingMcpFiles = findMcpFiles(sessionDir);
       expect(remainingMcpFiles).toEqual([]);
     },
     25_000,
@@ -718,12 +725,10 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
         });
         expect(sessionResp.result).toBeDefined();
 
-        const mcpFilesBeforeSigterm = readdirSync(sessionDir).filter((f) =>
-          f.startsWith(".spore-acp-mcp-"),
-        );
+        const mcpFilesBeforeSigterm = findMcpFiles(sessionDir);
         expect(mcpFilesBeforeSigterm).toHaveLength(1);
         if (process.platform !== "win32") {
-          const mode = statSync(join(sessionDir, mcpFilesBeforeSigterm[0])).mode & 0o777;
+          const mode = statSync(mcpFilesBeforeSigterm[0]).mode & 0o777;
           expect(mode).toBe(0o600);
         }
 
@@ -731,9 +736,7 @@ describe("MCP end-to-end integration with real Pi RPC", () => {
         const exitResult = await exitPromise;
         expect(exitResult.code).toBe(143);
 
-        const remainingMcpFiles = readdirSync(sessionDir).filter((f) =>
-          f.startsWith(".spore-acp-mcp-"),
-        );
+        const remainingMcpFiles = findMcpFiles(sessionDir);
         expect(remainingMcpFiles).toEqual([]);
       } finally {
         rl.close();

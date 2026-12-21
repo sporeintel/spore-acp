@@ -2,7 +2,7 @@ import { Readable, Writable } from "node:stream";
 import { format } from "node:util";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { AGENT_VERSION, createSporeAgent } from "./agent.js";
-import { runTerminalLogin } from "./auth.js";
+import { runTerminalLogin, runTerminalLogout } from "./auth.js";
 import { cleanupAllMcpServersFiles } from "./mcp-config.js";
 import { stopAllPiRpcSessions } from "./pi-bridge.js";
 
@@ -26,7 +26,8 @@ function printHelp(): void {
       "",
       "Usage:",
       "  spore-acp            Start the ACP JSON-RPC server over stdio",
-      "  spore-acp --login    Authenticate with Spore Desktop, ELP, or Spore Cloud API",
+      "  spore-acp --login    Authenticate with Spore Desktop or Encrypted Local Proxy",
+      "  spore-acp --logout   Sign out, reset daemon account state, and prune sessions",
       "  spore-acp --version  Print version",
       "  spore-acp --help     Show this help",
       "",
@@ -49,6 +50,11 @@ async function main(): Promise<void> {
 
   if (args.includes("--login")) {
     const ok = await runTerminalLogin();
+    process.exit(ok ? 0 : 1);
+  }
+
+  if (args.includes("--logout")) {
+    const ok = await runTerminalLogout();
     process.exit(ok ? 0 : 1);
   }
 

@@ -13,8 +13,10 @@ import pkg from "../package.json" with { type: "json" };
 import {
   type AuthCheckResult,
   checkAuthAsync,
+  DAEMON_TOKEN_PREFIX,
   DEFAULT_DIRECT_URL,
-  readLocalDaemonToken,
+  MISSING_SCOPED_INFERENCE_KEY_ERROR,
+  readScopedLocalInferenceKey,
 } from "./auth.js";
 import {
   fingerprintMcpServers,
@@ -29,7 +31,7 @@ import {
   type PiSessionMessage,
   readPiSessionMessagesFromFile,
 } from "./pi-bridge.js";
-import { isValidSessionId, SessionStore } from "./session-store.js";
+import { isValidSessionId, sanitizeAccountScope, SessionStore } from "./session-store.js";
 import {
   promptBlocksToPiInput,
   translatePiEventToAcpUpdates,
@@ -59,6 +61,7 @@ interface ActiveTurn {
 
 interface ManagedSession {
   id: string;
+  accountId: string;
   cwd: string;
   sessionFile: string;
   mcpServersFingerprint: string;
@@ -185,7 +188,7 @@ export function buildTerminalAuthMethod(scriptPath: string): AuthMethod {
   return {
     id: TERMINAL_AUTH_METHOD_ID,
     name: "Sign in to Spore",
-    description: "Connect Spore Desktop Local Daemon, Encrypted Local Proxy, or Spore Cloud API",
+    description: "Connect Spore Desktop Local Daemon or Encrypted Local Proxy",
     type: "terminal",
     args: ["--login"],
     env: {},
@@ -217,43 +220,106 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
   const sessions = new Map<string, ManagedSession>();
   const pendingLoads = new Map<string, Promise<ManagedSession>>();
-
-  const ensureAuthenticated = async (): Promise<AuthCheckResult> => {
-    const auth = await authCheck(env);
-    if (!auth.authenticated) {
-      throw RequestError.authRequired(
-        { authMethods: [TERMINAL_AUTH_METHOD_ID] },
-        "Spore authentication required. Run `spore-acp --login`, open Spore Desktop, or set SPORE_API_KEY.",
-      );
-    }
-    return auth;
-  };
-
-  const resolveSessionEnv = (auth: AuthCheckResult): NodeJS.ProcessEnv => {
-    if (auth.source !== "desktop-daemon") {
-      return env;
-    }
-    const token = readLocalDaemonToken(env);
-    if (!token) {
-      return env;
-    }
-    const serverUrl = auth.serverUrl ?? DEFAULT_DIRECT_URL;
-    return {
-      ...env,
-      SPORE_SERVER_URL: serverUrl,
-      SPORE_API_KEY: token,
-      SPORE_DIRECT_GATEWAY: "1",
-      SPORE_DAEMON_URL: serverUrl,
-    };
-  };
+  let activeAccountId: string | null = null;
 
   const cleanupAllSessions = async () => {
     const active = [...sessions.values()];
     sessions.clear();
+    pendingLoads.clear();
     for (const s of active) {
       s.unsubscribeExit();
     }
     await Promise.allSettled(active.map((s) => s.pi.stop()));
+  };
+
+  const resolveAuthAccountId = (auth: AuthCheckResult): string => {
+    if (auth.accountId?.trim()) {
+      return sanitizeAccountScope(auth.accountId.trim());
+    }
+    return sanitizeAccountScope(auth.source ? `default_${auth.source}` : "default");
+  };
+
+  const reconcileAuthState = async (auth: AuthCheckResult): Promise<string | null> => {
+    if (!auth.authenticated) {
+      if (sessions.size > 0) {
+        await cleanupAllSessions();
+      }
+      if (auth.reason !== "elp_unavailable") {
+        if (activeAccountId !== null) {
+          sessionStore.pruneAll();
+        }
+        activeAccountId = null;
+      }
+      return null;
+    }
+
+    const nextAccountId = resolveAuthAccountId(auth);
+    if (activeAccountId !== nextAccountId) {
+      if (activeAccountId !== null) {
+        await cleanupAllSessions();
+      }
+      sessionStore.pruneOtherAccounts(nextAccountId);
+      activeAccountId = nextAccountId;
+    }
+    return nextAccountId;
+  };
+
+  const ensureAuthenticated = async (): Promise<{
+    auth: AuthCheckResult;
+    accountId: string;
+    store: SessionStore;
+  }> => {
+    const auth = await authCheck(env);
+    const accountId = await reconcileAuthState(auth);
+    if (!auth.authenticated || !accountId) {
+      throw RequestError.authRequired(
+        {
+          authMethods: [TERMINAL_AUTH_METHOD_ID],
+          ...(auth.reason ? { reason: auth.reason } : {}),
+        },
+        auth.error ??
+          "Spore authentication required. Run `spore-acp --login`, open Spore Desktop, or set SPORE_API_KEY.",
+      );
+    }
+    return {
+      auth,
+      accountId,
+      store: sessionStore.forAccount(accountId),
+    };
+  };
+
+  const resolveSessionEnv = (auth: AuthCheckResult): NodeJS.ProcessEnv => {
+    const sanitizedEnv: NodeJS.ProcessEnv = { ...env };
+    delete sanitizedEnv.SPORE_DIRECT_TOKEN;
+    if (sanitizedEnv.SPORE_API_KEY?.trim().startsWith(DAEMON_TOKEN_PREFIX)) {
+      delete sanitizedEnv.SPORE_API_KEY;
+    }
+
+    if (auth.source !== "desktop-daemon") {
+      if (auth.isElp && auth.serverUrl && !sanitizedEnv.SPORE_SERVER_URL?.trim()) {
+        sanitizedEnv.SPORE_SERVER_URL = auth.serverUrl;
+      }
+      return sanitizedEnv;
+    }
+
+    const scopedKey = readScopedLocalInferenceKey(env);
+    if (!scopedKey) {
+      throw RequestError.authRequired(
+        {
+          authMethods: [TERMINAL_AUTH_METHOD_ID],
+          reason: "missing_scoped_inference_key",
+        },
+        MISSING_SCOPED_INFERENCE_KEY_ERROR,
+      );
+    }
+    const serverUrl = auth.serverUrl ?? DEFAULT_DIRECT_URL;
+    return {
+      ...sanitizedEnv,
+      SPORE_SERVER_URL: serverUrl,
+      SPORE_API_KEY: scopedKey,
+      SPORE_DIRECT_GATEWAY: "1",
+      SPORE_DAEMON_URL: serverUrl,
+    };
   };
 
   const translateSessionMcpServers = (
@@ -268,6 +334,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
   const startManagedSession = async (params: {
     sessionId: string;
+    accountId: string;
+    store: SessionStore;
     cwd: string;
     sessionFile: string;
     mcpServers: PiMcpServerEntry[];
@@ -338,6 +406,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
     const managed: ManagedSession = {
       id: params.sessionId,
+      accountId: params.accountId,
       cwd: params.cwd,
       sessionFile: params.sessionFile,
       mcpServersFingerprint: fingerprintMcpServers(params.mcpServers),
@@ -359,11 +428,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     });
 
     const now = new Date().toISOString();
-    sessionStore.save({
+    params.store.save({
       sessionId: params.sessionId,
       sessionFile: params.sessionFile,
       cwd: params.cwd,
       modelId: currentModelId,
+      accountId: params.accountId,
       ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
       ...(params.title ? { title: params.title } : {}),
       createdAt: params.createdAt ?? now,
@@ -379,7 +449,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     requestedCwd: string,
     rawMcpServers: readonly McpServer[] | undefined,
   ): Promise<ManagedSession> => {
-    const auth = await ensureAuthenticated();
+    const { auth, accountId, store } = await ensureAuthenticated();
 
     if (!isValidSessionId(sessionId)) {
       throw RequestError.invalidParams({ sessionId }, "Invalid sessionId.");
@@ -389,12 +459,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       rawMcpServers !== undefined ? translateSessionMcpServers(rawMcpServers) : undefined;
 
     const existing = sessions.get(sessionId);
-    if (existing && !existing.exited) {
+    if (existing && !existing.exited && existing.accountId === accountId) {
       const mcpServersUnchanged =
         translatedMcpServers === undefined ||
         fingerprintMcpServers(translatedMcpServers) === existing.mcpServersFingerprint;
       if (mcpServersUnchanged) {
-        sessionStore.update(sessionId, { updatedAt: new Date().toISOString() });
+        store.update(sessionId, { updatedAt: new Date().toISOString() });
         return existing;
       }
 
@@ -406,9 +476,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       existing.unsubscribeExit();
       await existing.pi.stop().catch(() => {});
     }
-    if (existing?.exited) {
+    if (existing && (existing.exited || existing.accountId !== accountId)) {
       existing.unsubscribeExit();
       sessions.delete(sessionId);
+      if (!existing.exited) {
+        await existing.pi.stop().catch(() => {});
+      }
     }
 
     const inFlight = pendingLoads.get(sessionId);
@@ -416,13 +489,15 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       return inFlight;
     }
 
-    const persisted = sessionStore.load(sessionId);
+    const persisted = store.load(sessionId);
     if (!persisted) {
       throw RequestError.sessionNotFound(sessionId);
     }
 
     const loadPromise = startManagedSession({
       sessionId: persisted.sessionId,
+      accountId,
+      store,
       cwd: requestedCwd || persisted.cwd,
       sessionFile: persisted.sessionFile,
       mcpServers: translatedMcpServers ?? [],
@@ -476,15 +551,17 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
   app.onRequest("auth/status", async () => {
     const auth = await authCheck(env);
+    await reconcileAuthState(auth);
     return {
       state: auth.authenticated ? "authenticated" : "unauthenticated",
     };
   });
 
   app.onRequest("session/list", async ({ params }) => {
+    const { store } = await ensureAuthenticated();
     const cwdFilter =
       typeof params?.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
-    const records = sessionStore.list(cwdFilter ? { cwd: cwdFilter } : undefined);
+    const records = store.list(cwdFilter ? { cwd: cwdFilter } : undefined);
     return {
       sessions: records.map((record) => ({
         sessionId: record.sessionId,
@@ -496,13 +573,15 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/new", async ({ params }) => {
-    const auth = await ensureAuthenticated();
+    const { auth, accountId, store } = await ensureAuthenticated();
 
     const sessionId = randomUUID();
-    const sessionFile = sessionStore.ensureSessionFile(sessionId);
+    const sessionFile = store.ensureSessionFile(sessionId);
     const mcpServers = translateSessionMcpServers(params.mcpServers);
     const managed = await startManagedSession({
       sessionId,
+      accountId,
+      store,
       cwd: params.cwd,
       sessionFile,
       mcpServers,
@@ -545,8 +624,9 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/set_config_option", async ({ params }) => {
+    const { accountId, store } = await ensureAuthenticated();
     const session = sessions.get(params.sessionId);
-    if (!session) {
+    if (!session || session.accountId !== accountId) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
 
@@ -562,7 +642,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       if (state.thinkingLevel) {
         session.currentThinkingLevel = state.thinkingLevel;
       }
-      sessionStore.update(session.id, {
+      store.update(session.id, {
         modelId: session.currentModelId,
         ...(session.currentThinkingLevel ? { thinkingLevel: session.currentThinkingLevel } : {}),
       });
@@ -574,7 +654,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     if (params.configId === "thought_level") {
       await session.pi.setThinkingLevel(value);
       session.currentThinkingLevel = value;
-      sessionStore.update(session.id, {
+      store.update(session.id, {
         thinkingLevel: session.currentThinkingLevel,
       });
       return {
@@ -586,8 +666,9 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/prompt", async ({ params, client }) => {
+    const { accountId, store } = await ensureAuthenticated();
     const session = sessions.get(params.sessionId);
-    if (!session) {
+    if (!session || session.accountId !== accountId) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
 
@@ -600,7 +681,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       const derived = deriveSessionTitle(message);
       if (derived) {
         session.title = derived;
-        sessionStore.update(session.id, { title: derived });
+        store.update(session.id, { title: derived });
       }
     }
 
@@ -613,7 +694,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
         settled = true;
         unsubscribe();
         session.activeTurn = null;
-        sessionStore.update(session.id, { updatedAt: new Date().toISOString() });
+        store.update(session.id, { updatedAt: new Date().toISOString() });
         void notifyChain.finally(() => resolve({ stopReason }));
       };
 

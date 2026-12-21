@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { DAEMON_TOKEN_PREFIX } from "./auth.js";
 import {
   cleanupMcpServersFile,
   MCP_SERVERS_FILE_ENV_VAR,
@@ -203,6 +204,10 @@ export class PiRpcSession implements PiSession {
     const hasMcpServers = Boolean(this.options.mcpServers && this.options.mcpServers.length > 0);
     let mcpExtensionPath: string | undefined;
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
+    delete childEnv.SPORE_DIRECT_TOKEN;
+    if (childEnv.SPORE_API_KEY?.trim().startsWith(DAEMON_TOKEN_PREFIX)) {
+      delete childEnv.SPORE_API_KEY;
+    }
 
     if (hasMcpServers && this.options.mcpServers) {
       this.mcpServersFile = writeMcpServersFile(this.options.mcpServers, {

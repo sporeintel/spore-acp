@@ -5,6 +5,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { BrowserLoginError } from "./browser-auth.js";
 import {
+  ALLOW_PLAINTEXT_CLOUD_ENV_VAR,
   checkAuth,
   checkAuthAsync,
   DAEMON_TOKEN_FILENAME,
@@ -15,17 +16,24 @@ import {
   detectElpHealth,
   getConfigPath,
   getDaemonTokenPath,
+  getProxyKeysPath,
   isDirectGatewayUrl,
   isElpUrl,
   isLoopbackUrl,
+  isPlaintextCloudAllowed,
   isValidApiKey,
+  isValidLocalKey,
   openaiBaseUrl,
+  PROXY_KEYS_FILENAME,
   readLocalDaemonToken,
+  readScopedLocalInferenceKey,
   redactApiKey,
   runTerminalLogin,
+  runTerminalLogout,
   saveSporeConfigAtomic,
   SPORE_KEY_DASHBOARD_URL,
 } from "./auth.js";
+import { SessionStore } from "./session-store.js";
 
 const LOCAL_STARTUP_TIP =
   'Tip: Open Spore Desktop or run "spore start" to enable local zero-login inference.';
@@ -129,29 +137,46 @@ describe("auth helpers", () => {
     ).toBe("spore_daemon_abc123");
   });
 
-  it("authenticates via SPORE_DIRECT_TOKEN env fallback when no daemon_token file exists", async () => {
+  it("resolves proxy_keys.json, requires scoped sk_local_ for DirectGateway, and refuses daemon_token-only auth", async () => {
     const home = makeTempHome();
-    const emptyDataDir = join(home, "empty-data");
-    mkdirSync(emptyDataDir, { recursive: true });
-    const env: NodeJS.ProcessEnv = {
-      HOME: home,
-      SPORE_DATA_DIR: emptyDataDir,
-      SPORE_DIRECT_TOKEN: "spore_daemon_from_env",
-    };
+    const dataDir = join(home, "empty-data");
+    mkdirSync(dataDir, { recursive: true });
+    expect(getProxyKeysPath({ SPORE_DATA_DIR: dataDir })).toBe(join(dataDir, PROXY_KEYS_FILENAME));
+    expect(isValidLocalKey("sk_local_abc")).toBe(true);
+    expect(isValidLocalKey("spore_daemon_abc")).toBe(false);
 
     const healthyFetch: typeof fetch = async (url) => {
       expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
 
-    const result = await checkAuthAsync(env, { fetchImpl: healthyFetch });
-    expect(result).toEqual({
+    // SPORE_DIRECT_TOKEN / daemon_token alone must fail closed and never authenticate Pi inference.
+    const daemonOnlyEnv: NodeJS.ProcessEnv = {
+      HOME: home,
+      SPORE_DATA_DIR: dataDir,
+      SPORE_DIRECT_TOKEN: "spore_daemon_from_env",
+    };
+    const daemonOnlyResult = await checkAuthAsync(daemonOnlyEnv, { fetchImpl: healthyFetch });
+    expect(daemonOnlyResult.authenticated).toBe(false);
+    expect(daemonOnlyResult.reason).toBe("missing_scoped_inference_key");
+    expect(daemonOnlyResult.error).toContain("sk_local_");
+
+    // Scoped SPORE_LOCAL_API_KEY env fallback authenticates DirectGateway without exposing daemon_token.
+    const scopedEnv: NodeJS.ProcessEnv = {
+      HOME: home,
+      SPORE_DATA_DIR: dataDir,
+      SPORE_LOCAL_API_KEY: "sk_local_scoped_from_env",
+    };
+    expect(readScopedLocalInferenceKey(scopedEnv)).toBe("sk_local_scoped_from_env");
+    const result = await checkAuthAsync(scopedEnv, { fetchImpl: healthyFetch });
+    expect(result).toMatchObject({
       authenticated: true,
       source: "desktop-daemon",
       serverUrl: DEFAULT_DIRECT_URL,
       isElp: false,
       isDirectGateway: true,
     });
+    expect(result.accountId).toMatch(/^local_[0-9a-f]{24}$/);
   });
 
   it("honors custom loopback DirectGateway serverUrl saved in spore.json on restart", async () => {
@@ -160,6 +185,11 @@ describe("auth helpers", () => {
     mkdirSync(dataDir, { recursive: true });
     const customDirectUrl = "http://127.0.0.1:28791";
     writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_custom_port\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_custom_port_key" }),
+      "utf8",
+    );
     const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
 
     // Simulate --login Option 1 saving custom loopback serverUrl without apiKey.
@@ -179,7 +209,7 @@ describe("auth helpers", () => {
     };
 
     const fromSavedCustom = await checkAuthAsync(env, { fetchImpl: customHealthyFetch });
-    expect(fromSavedCustom).toEqual({
+    expect(fromSavedCustom).toMatchObject({
       authenticated: true,
       source: "desktop-daemon",
       serverUrl: customDirectUrl,
@@ -213,69 +243,101 @@ describe("auth helpers", () => {
     }
   });
 
-  it("supports zero-login DirectGateway auto-auth when healthy and rejects stale daemon_token files", async () => {
+  it("supports zero-login DirectGateway auto-auth with scoped sk_local_ and fails closed when ELP is down", async () => {
     const home = makeTempHome();
     const dataDir = join(home, "daemon-data");
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_live_token\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_live_scoped_token" }),
+      "utf8",
+    );
     const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
 
     // Sync checkAuth does not falsely authenticate from a token file alone.
     expect(checkAuth(env).authenticated).toBe(false);
 
-    // Stale token file when Spore Desktop is NOT running -> unauthenticated.
+    // Stale token files when Spore Desktop is NOT running -> unauthenticated.
     const downFetch: typeof fetch = async () => {
       throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
     };
-    await expect(checkAuthAsync(env, { fetchImpl: downFetch })).resolves.toEqual({
+    await expect(checkAuthAsync(env, { fetchImpl: downFetch })).resolves.toMatchObject({
       authenticated: false,
     });
 
-    // Live DirectGateway (/healthz 200 OK) + daemon_token -> authenticated via desktop-daemon.
+    // Live DirectGateway (/healthz 200 OK) + proxy_keys.json sk_local_ -> authenticated via desktop-daemon.
     const healthyFetch: typeof fetch = async (url) => {
-      expect(String(url)).toBe(`${DEFAULT_DIRECT_URL}/healthz`);
-      return new Response(
-        JSON.stringify({ ok: true, mode: "direct", status: "ok", version: "0.9.0", linked: true }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      const target = String(url);
+      if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+        return new Response(
+          JSON.stringify({ ok: true, mode: "direct", status: "ok", version: "0.9.0", linked: true }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target === `${DEFAULT_DIRECT_URL}/v1/daemon/status`) {
+        return new Response(JSON.stringify({ running: true, linked: true, user_id: "usr_alice" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
     };
     const autoAuth = await checkAuthAsync(env, { fetchImpl: healthyFetch });
-    expect(autoAuth).toEqual({
+    expect(autoAuth).toMatchObject({
       authenticated: true,
       source: "desktop-daemon",
       serverUrl: DEFAULT_DIRECT_URL,
       isElp: false,
       isDirectGateway: true,
     });
+    expect(autoAuth.accountId).toMatch(/^user_[0-9a-f]{24}$/);
     expect(JSON.stringify(autoAuth)).not.toContain("spore_daemon_live_token");
+    expect(JSON.stringify(autoAuth)).not.toContain("sk_local_live_scoped_token");
 
-    // Priority: saved spore.json beats desktop-daemon without probing /healthz.
-    let probeCalls = 0;
-    const countingFetch: typeof fetch = async () => {
-      probeCalls += 1;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    };
+    // W2-P0-12: Saved plaintext cloud serverUrl fails closed without SPORE_ALLOW_PLAINTEXT_CLOUD=1.
     saveSporeConfigAtomic({ serverUrl: DEFAULT_CLOUD_SERVER, apiKey: "sk_spore_saved123" }, env);
-    const fromConfig = await checkAuthAsync(env, { fetchImpl: countingFetch });
-    expect(fromConfig.source).toBe("config");
-    expect(probeCalls).toBe(0);
+    const blockedCloud = await checkAuthAsync(env, { fetchImpl: healthyFetch });
+    expect(blockedCloud.authenticated).toBe(false);
+    expect(blockedCloud.reason).toBe("plaintext_cloud_blocked");
 
-    // Priority: SPORE_API_KEY env var beats saved spore.json and desktop-daemon.
+    // W2-P0-12: Saved ELP config verifies ELP health and fails closed when ELP is unavailable.
+    saveSporeConfigAtomic({ serverUrl: DEFAULT_ELP_URL, apiKey: "sk_local_saved123" }, env);
+    const elpDown = await checkAuthAsync(env, { fetchImpl: downFetch });
+    expect(elpDown.authenticated).toBe(false);
+    expect(elpDown.reason).toBe("elp_unavailable");
+    expect(elpDown.error).toContain("Encrypted Local Proxy");
+
+    const elpHealthyFetch: typeof fetch = async (url) => {
+      if (String(url) === `${DEFAULT_ELP_URL}/health`) {
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("down", { status: 503 });
+    };
+    const fromConfig = await checkAuthAsync(env, { fetchImpl: elpHealthyFetch });
+    expect(fromConfig.authenticated).toBe(true);
+    expect(fromConfig.source).toBe("config");
+    expect(fromConfig.isElp).toBe(true);
+
+    // Priority: SPORE_API_KEY env var beats saved spore.json and defaults to ELP (never plaintext cloud).
     const fromEnv = await checkAuthAsync(
-      { ...env, SPORE_API_KEY: "sk_local_envkey999" },
-      { fetchImpl: countingFetch },
+      { ...env, SPORE_API_KEY: "sk_spore_envkey999" },
+      { fetchImpl: elpHealthyFetch },
     );
+    expect(fromEnv.authenticated).toBe(true);
     expect(fromEnv.source).toBe("env");
+    expect(fromEnv.serverUrl).toBe(DEFAULT_ELP_URL);
     expect(fromEnv.isElp).toBe(true);
-    expect(probeCalls).toBe(0);
   });
 
-  it("saves config atomically with 0600 mode and detects auth from env or file", () => {
+  it("saves config atomically with 0600 mode, defaults keys to ELP, and blocks plaintext cloud without opt-in", () => {
     const home = makeTempHome();
     const env: NodeJS.ProcessEnv = { HOME: home };
 
     expect(checkAuth(env).authenticated).toBe(false);
+    expect(isPlaintextCloudAllowed(env)).toBe(false);
 
+    // Explicit plaintext cloud URL is blocked by default.
     const savedPath = saveSporeConfigAtomic(
       { serverUrl: DEFAULT_CLOUD_SERVER, apiKey: "sk_spore_testkey123" },
       env,
@@ -283,18 +345,65 @@ describe("auth helpers", () => {
     expect(savedPath).toBe(getConfigPath(env));
     expect(statSync(savedPath).mode & 0o777).toBe(0o600);
 
+    const blocked = checkAuth(env);
+    expect(blocked.authenticated).toBe(false);
+    expect(blocked.reason).toBe("plaintext_cloud_blocked");
+
+    // Explicit opt-in allows plaintext cloud.
+    const optedIn = checkAuth({ ...env, [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1" });
+    expect(optedIn.authenticated).toBe(true);
+    expect(optedIn.source).toBe("config");
+
+    // Saving ELP config or setting SPORE_API_KEY without SPORE_SERVER_URL defaults to ELP.
+    saveSporeConfigAtomic({ serverUrl: DEFAULT_ELP_URL, apiKey: "sk_local_testkey123" }, env);
     const fromFile = checkAuth(env);
     expect(fromFile.authenticated).toBe(true);
     expect(fromFile.source).toBe("config");
+    expect(fromFile.isElp).toBe(true);
 
-    const fromEnv = checkAuth({ HOME: home, SPORE_API_KEY: "sk_local_envkey999" });
+    const fromEnv = checkAuth({ HOME: home, SPORE_API_KEY: "sk_spore_envkey999" });
     expect(fromEnv.authenticated).toBe(true);
     expect(fromEnv.source).toBe("env");
+    expect(fromEnv.serverUrl).toBe(DEFAULT_ELP_URL);
     expect(fromEnv.isElp).toBe(true);
   });
 
-  it("runs interactive --login for Spore Cloud API and redacts key in output", async () => {
+  it("W2-P0-12: refuses plaintext cloud in --login by default and allows it only with SPORE_ALLOW_PLAINTEXT_CLOUD=1", async () => {
     const home = makeTempHome();
+
+    // Without SPORE_ALLOW_PLAINTEXT_CLOUD=1, selecting option 3 fails closed without contacting cloud.
+    {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let captured = "";
+      output.on("data", (chunk) => {
+        captured += chunk.toString();
+      });
+
+      const neverCloudFetch: typeof fetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith("/health") || u.endsWith("/healthz")) {
+          return new Response("down", { status: 503 });
+        }
+        throw new Error(`Unexpected cloud fetch: ${u}`);
+      };
+
+      input.write("3\n");
+      input.end();
+
+      const ok = await runTerminalLogin({
+        input,
+        output,
+        env: { HOME: home },
+        fetchImpl: neverCloudFetch,
+      });
+
+      expect(ok).toBe(false);
+      expect(captured).toContain("Refused plaintext cloud connection");
+      expect(captured).toContain(ALLOW_PLAINTEXT_CLOUD_ENV_VAR);
+    }
+
+    // With explicit SPORE_ALLOW_PLAINTEXT_CLOUD=1, option 3 works and redacts key in output.
     const input = new PassThrough();
     const output = new PassThrough();
     let captured = "";
@@ -324,7 +433,7 @@ describe("auth helpers", () => {
     const ok = await runTerminalLogin({
       input,
       output,
-      env: { HOME: home },
+      env: { HOME: home, [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1" },
       fetchImpl: mockFetch,
     });
 
@@ -343,12 +452,18 @@ describe("auth helpers", () => {
     expect(saved.apiKey).toBe(rawSecret);
   });
 
-  it("connects to Spore Desktop Local Daemon in --login with zero manual API key pasting", async () => {
+  it("connects to Spore Desktop Local Daemon in --login using scoped sk_local_ (never daemon_token)", async () => {
     const home = makeTempHome();
     const dataDir = join(home, "daemon-data");
     mkdirSync(dataDir, { recursive: true });
     const rawDaemonToken = "spore_daemon_super_secret_999";
+    const rawScopedKey = "sk_local_scoped_proxy_key_888";
     writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), `${rawDaemonToken}\n`, "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: rawScopedKey }),
+      "utf8",
+    );
     const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
 
     // Pre-existing cloud credentials should be cleared when switching to Local Desktop.
@@ -370,7 +485,7 @@ describe("auth helpers", () => {
         });
       }
       if (u === `${DEFAULT_DIRECT_URL}/v1/models`) {
-        expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${rawDaemonToken}`);
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe(`Bearer ${rawScopedKey}`);
         return new Response(JSON.stringify({ data: [{ id: "qwen3-coder-30b:64k:personal" }] }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -392,10 +507,11 @@ describe("auth helpers", () => {
 
     expect(ok).toBe(true);
     expect(captured).toContain(`1) Spore Desktop Local Daemon (${DEFAULT_DIRECT_URL}/v1) [running]`);
-    expect(captured).toContain("Choose connection [1/2/3] (default 1):");
+    expect(captured).toContain("Choose connection [1/2] (default 1):");
     expect(captured).toContain("Zero-login auto-connect is active.");
     expect(captured).not.toContain("API key:");
     expect(captured).not.toContain(rawDaemonToken);
+    expect(captured).not.toContain(rawScopedKey);
 
     const saved = JSON.parse(readFileSync(getConfigPath(env), "utf8")) as {
       serverUrl?: string;
@@ -403,6 +519,7 @@ describe("auth helpers", () => {
     };
     expect(saved).toEqual({ serverUrl: DEFAULT_DIRECT_URL });
     expect(JSON.stringify(saved)).not.toContain(rawDaemonToken);
+    expect(JSON.stringify(saved)).not.toContain(rawScopedKey);
   });
 
   it("runs interactive --login for ELP when healthy", async () => {
@@ -458,7 +575,7 @@ describe("auth helpers", () => {
     expect(saved.apiKey).toBe(rawSecret);
   });
 
-  it("prints a startup tip when neither local daemon nor encrypted local proxy is detected", async () => {
+  it("fails closed with startup tip when neither local daemon nor encrypted local proxy is detected", async () => {
     const home = makeTempHome();
     const input = new PassThrough();
     const output = new PassThrough();
@@ -484,9 +601,10 @@ describe("auth helpers", () => {
     expect(ok).toBe(false);
     expect(captured).toContain("[not detected]");
     expect(captured).toContain(LOCAL_STARTUP_TIP);
+    expect(captured).toContain("Encrypted Local Proxy");
   });
 
-  it("saves a key returned by browser sign-in without asking for a paste", async () => {
+  it("saves a key returned by browser sign-in when plaintext cloud opt-in is enabled", async () => {
     const home = makeTempHome();
     const input = new PassThrough();
     const output = new PassThrough();
@@ -512,7 +630,7 @@ describe("auth helpers", () => {
     const ok = await runTerminalLogin({
       input,
       output,
-      env: { HOME: home },
+      env: { HOME: home, [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1" },
       fetchImpl: mockFetch,
       browserLogin: async ({ log } = {}) => {
         log?.("https://app.sporeintel.com/auth/cli?port=54321&state=abc&client=Spore%20ACP");
@@ -528,7 +646,7 @@ describe("auth helpers", () => {
     expect(saved.apiKey).toBe(rawSecret);
   });
 
-  it("falls back to pasting a key when browser sign-in times out", async () => {
+  it("falls back to pasting a key when browser sign-in times out under plaintext cloud opt-in", async () => {
     const home = makeTempHome();
     const input = new PassThrough();
     const output = new PassThrough();
@@ -553,7 +671,7 @@ describe("auth helpers", () => {
     const ok = await runTerminalLogin({
       input,
       output,
-      env: { HOME: home },
+      env: { HOME: home, [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1" },
       fetchImpl: mockFetch,
       browserLogin: async () => {
         throw new BrowserLoginError("Browser sign-in timed out after 180s.", "timeout");
@@ -566,6 +684,57 @@ describe("auth helpers", () => {
     expect(captured).not.toContain(rawSecret);
     const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as { apiKey: string };
     expect(saved.apiKey).toBe(rawSecret);
+  });
+
+  it("W2-P1-20: runTerminalLogout clears saved config, notifies daemon reset, and prunes persisted sessions", async () => {
+    const home = makeTempHome();
+    const dataDir = join(home, "spore-data");
+    const sessionDir = join(home, "acp-sessions");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_reset_tok\n", "utf8");
+    const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
+    saveSporeConfigAtomic({ serverUrl: DEFAULT_ELP_URL, apiKey: "sk_local_old" }, env);
+
+    const store = new SessionStore({ dir: sessionDir, accountId: "user_alice" });
+    const file = store.ensureSessionFile("sess-1");
+    store.save({
+      sessionId: "sess-1",
+      sessionFile: file,
+      cwd: "/tmp/work",
+      modelId: "m1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    let resetCalled = 0;
+    const output = new PassThrough();
+    let captured = "";
+    output.on("data", (chunk) => {
+      captured += chunk.toString();
+    });
+
+    const ok = await runTerminalLogout({
+      output,
+      env,
+      sessionDir,
+      fetchImpl: async (url, init) => {
+        if (String(url) === `${DEFAULT_DIRECT_URL}/v1/daemon/reset-account-state`) {
+          resetCalled += 1;
+          expect(init?.method).toBe("POST");
+          expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+            "Bearer spore_daemon_reset_tok",
+          );
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    expect(ok).toBe(true);
+    expect(resetCalled).toBe(1);
+    expect(captured).toContain("reset local daemon account state");
+    expect(JSON.parse(readFileSync(getConfigPath(env), "utf8"))).toEqual({});
+    expect(store.list()).toEqual([]);
   });
 });
 
