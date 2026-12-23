@@ -368,6 +368,54 @@ describe("auth helpers", () => {
     expect(fromEnv.isElp).toBe(true);
   });
 
+  it("blocks non-loopback SPORE_SERVER_URL when key comes from spore.json unless plaintext cloud opt-in is set", async () => {
+    const home = makeTempHome();
+    const baseEnv: NodeJS.ProcessEnv = { HOME: home };
+    saveSporeConfigAtomic({ serverUrl: DEFAULT_ELP_URL, apiKey: "sk_spore_configkey123" }, baseEnv);
+
+    const envWithCloudUrl: NodeJS.ProcessEnv = {
+      HOME: home,
+      SPORE_SERVER_URL: DEFAULT_CLOUD_SERVER,
+    };
+
+    const syncBlocked = checkAuth(envWithCloudUrl);
+    expect(syncBlocked.authenticated).toBe(false);
+    expect(syncBlocked.reason).toBe("plaintext_cloud_blocked");
+    expect(syncBlocked.error).toContain(DEFAULT_CLOUD_SERVER);
+
+    const asyncBlocked = await checkAuthAsync(envWithCloudUrl, {
+      fetchImpl: async () => {
+        throw new Error("should not probe network when plaintext cloud is blocked");
+      },
+    });
+    expect(asyncBlocked.authenticated).toBe(false);
+    expect(asyncBlocked.reason).toBe("plaintext_cloud_blocked");
+
+    const optedIn = checkAuth({
+      ...envWithCloudUrl,
+      [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1",
+    });
+    expect(optedIn.authenticated).toBe(true);
+    expect(optedIn.source).toBe("config");
+    expect(optedIn.serverUrl).toBe(DEFAULT_CLOUD_SERVER);
+    expect(optedIn.isElp).toBe(false);
+    expect(optedIn.isDirectGateway).toBe(false);
+
+    // Loopback SPORE_SERVER_URL overrides a cloud URL saved in spore.json.
+    saveSporeConfigAtomic(
+      { serverUrl: DEFAULT_CLOUD_SERVER, apiKey: "sk_spore_configkey123" },
+      baseEnv,
+    );
+    const loopbackOverride = checkAuth({
+      HOME: home,
+      SPORE_SERVER_URL: DEFAULT_ELP_URL,
+    });
+    expect(loopbackOverride.authenticated).toBe(true);
+    expect(loopbackOverride.source).toBe("config");
+    expect(loopbackOverride.serverUrl).toBe(DEFAULT_ELP_URL);
+    expect(loopbackOverride.isElp).toBe(true);
+  });
+
   it("W2-P0-12: refuses plaintext cloud in --login by default and allows it only with SPORE_ALLOW_PLAINTEXT_CLOUD=1", async () => {
     const home = makeTempHome();
 

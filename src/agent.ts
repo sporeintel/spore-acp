@@ -672,6 +672,10 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       throw RequestError.sessionNotFound(params.sessionId);
     }
 
+    if (session.activeTurn !== null) {
+      throw RequestError.invalidParams("A prompt is already active on this session");
+    }
+
     const { message, images } = promptBlocksToPiInput(params.prompt);
     if (!message && images.length === 0) {
       return { stopReason: "end_turn" as const };

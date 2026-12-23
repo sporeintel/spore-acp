@@ -207,6 +207,77 @@ describe("loopback callback server", () => {
     await expect(session.done).resolves.toBe("sk_local_proxy_key");
   });
 
+  it("allows CORS from custom appUrl and SPORE_APP_URL origins while rejecting unrelated origins", async () => {
+    const state = "f".repeat(32);
+    const session = track(
+      await startCliCallbackServer({
+        appUrl: "https://staging.sporeintel.com/custom/path/",
+        state,
+        timeoutMs: 5000,
+      }),
+    );
+
+    const callback = `http://127.0.0.1:${session.port}/callback`;
+
+    const preflight = await fetch(callback, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://staging.sporeintel.com",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Content-Type",
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://staging.sporeintel.com");
+
+    const blocked = await fetch(callback, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(blocked.status).toBe(403);
+    expect(blocked.headers.get("access-control-allow-origin")).toBeNull();
+
+    const ok = await fetch(callback, {
+      method: "POST",
+      headers: {
+        Origin: "https://staging.sporeintel.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ key: "sk_spore_custom_origin", state }),
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("access-control-allow-origin")).toBe("https://staging.sporeintel.com");
+    await expect(session.done).resolves.toBe("sk_spore_custom_origin");
+
+    const envSession = track(
+      await startCliCallbackServer({
+        env: { SPORE_APP_URL: "http://127.0.0.1:5173" },
+        state,
+        timeoutMs: 5000,
+      }),
+    );
+    const envPreflight = await fetch(`http://127.0.0.1:${envSession.port}/callback`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://127.0.0.1:5173" },
+    });
+    expect(envPreflight.status).toBe(204);
+    expect(envPreflight.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5173");
+
+    const nonHttpSession = track(
+      await startCliCallbackServer({
+        appUrl: "file:///tmp/app",
+        state,
+        timeoutMs: 5000,
+      }),
+    );
+    const nullOriginPreflight = await fetch(`http://127.0.0.1:${nonHttpSession.port}/callback`, {
+      method: "OPTIONS",
+      headers: { Origin: "null" },
+    });
+    expect(nullOriginPreflight.status).toBe(403);
+    expect(nullOriginPreflight.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
   it("prints the clickable URL when the opener fails and resolves on callback", async () => {
     const lines: string[] = [];
     const pending = loginViaBrowser({

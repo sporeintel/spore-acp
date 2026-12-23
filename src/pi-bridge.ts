@@ -78,6 +78,8 @@ export interface PiSession {
   abort(): Promise<void>;
 }
 
+export const DEFAULT_RPC_COMMAND_TIMEOUT_MS = 15_000;
+
 export interface PiRpcSessionOptions {
   cwd: string;
   sessionFile?: string;
@@ -86,6 +88,7 @@ export interface PiRpcSessionOptions {
   piSporeExtensionPath?: string;
   mcpServers?: PiMcpServerEntry[];
   mcpExtensionPath?: string;
+  commandTimeoutMs?: number;
 }
 
 export function buildPiRpcArgs(options: {
@@ -161,6 +164,7 @@ export function resolveMcpExtensionPath(): string {
 interface PendingRpcRequest {
   resolve: (data: unknown) => void;
   reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
 }
 
 const activePiRpcSessions = new Set<PiRpcSession>();
@@ -248,6 +252,13 @@ export class PiRpcSession implements PiSession {
         this.stderrBuffer = this.stderrBuffer.slice(-8192);
       }
       process.stderr.write(`[pi] ${text}`);
+    });
+
+    child.stdin?.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+        return;
+      }
+      process.stderr.write(`[spore-acp] Pi RPC stdin error: ${err.message}\n`);
     });
 
     child.once("error", (err) => {
@@ -369,22 +380,50 @@ export class PiRpcSession implements PiSession {
     await this.sendCommand({ type: "abort" });
   }
 
-  private sendCommand(command: Record<string, unknown>): Promise<unknown> {
-    if (!this.child?.stdin || this.child.exitCode !== null) {
+  private sendCommand(command: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
+    const stdin = this.child?.stdin;
+    if (!stdin || this.child?.exitCode !== null || stdin.destroyed || stdin.writableEnded) {
       return Promise.reject(this.exitError ?? new Error("Pi RPC process is not running."));
     }
 
     const id = `rpc_${++this.nextId}`;
+    const commandType = typeof command.type === "string" ? command.type : "unknown";
     const payload = JSON.stringify({ ...command, id });
+    const effectiveTimeoutMs =
+      timeoutMs ?? this.options.commandTimeoutMs ?? DEFAULT_RPC_COMMAND_TIMEOUT_MS;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.child!.stdin!.write(`${payload}\n`, (err) => {
-        if (err) {
+      const entry: PendingRpcRequest = { resolve, reject };
+      if (effectiveTimeoutMs > 0 && Number.isFinite(effectiveTimeoutMs)) {
+        entry.timer = setTimeout(() => {
+          const current = this.pending.get(id);
+          if (!current) return;
           this.pending.delete(id);
-          reject(err);
-        }
-      });
+          current.reject(
+            new Error(`Pi RPC command "${commandType}" timed out after ${effectiveTimeoutMs}ms.`),
+          );
+        }, effectiveTimeoutMs);
+        entry.timer.unref?.();
+      }
+
+      this.pending.set(id, entry);
+
+      try {
+        stdin.write(`${payload}\n`, (err) => {
+          if (!err) return;
+          const current = this.pending.get(id);
+          if (!current) return;
+          this.pending.delete(id);
+          if (current.timer) clearTimeout(current.timer);
+          current.reject(err);
+        });
+      } catch (err) {
+        const current = this.pending.get(id);
+        if (!current) return;
+        this.pending.delete(id);
+        if (current.timer) clearTimeout(current.timer);
+        current.reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -406,6 +445,7 @@ export class PiRpcSession implements PiSession {
       const pending = this.pending.get(msg.id);
       if (!pending) return;
       this.pending.delete(msg.id);
+      if (pending.timer) clearTimeout(pending.timer);
       if (msg.success === true) {
         pending.resolve(msg.data);
       } else {
@@ -440,8 +480,26 @@ export class PiRpcSession implements PiSession {
   }
 
   private writeRaw(payload: Record<string, unknown>): void {
-    if (!this.child?.stdin || this.child.exitCode !== null) return;
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    const stdin = this.child?.stdin;
+    if (!stdin || this.child?.exitCode !== null || stdin.destroyed || stdin.writableEnded) return;
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+        if (!err) return;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+          return;
+        }
+        process.stderr.write(`[spore-acp] Pi RPC stdin write error: ${err.message}\n`);
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+        return;
+      }
+      process.stderr.write(
+        `[spore-acp] Pi RPC stdin write error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
   }
 
   private emit(event: Record<string, unknown>): void {
@@ -458,6 +516,7 @@ export class PiRpcSession implements PiSession {
 
   private rejectAllPending(error: Error): void {
     for (const [, pending] of this.pending) {
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(error);
     }
     this.pending.clear();
@@ -466,6 +525,10 @@ export class PiRpcSession implements PiSession {
   cleanupSyncOnExit(): void {
     activePiRpcSessions.delete(this);
     this.cleanupMcpFile();
+    for (const [, pending] of this.pending) {
+      if (pending.timer) clearTimeout(pending.timer);
+    }
+    this.pending.clear();
     const child = this.child;
     this.child = null;
     if (child && child.exitCode === null) {

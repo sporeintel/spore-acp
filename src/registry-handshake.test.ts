@@ -138,6 +138,7 @@ describe("agentclientprotocol/registry CI verification", () => {
   });
 
   it("validates registry/agent.json manifest fields", () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
     const manifest = JSON.parse(readFileSync(join(ROOT, "registry", "agent.json"), "utf8")) as {
       id: string;
       name: string;
@@ -149,10 +150,10 @@ describe("agentclientprotocol/registry CI verification", () => {
     };
     expect(manifest.id).toBe("spore-acp");
     expect(manifest.name).toBe("Spore");
-    expect(manifest.version).toBe("0.1.0");
+    expect(manifest.version).toBe(pkg.version);
     expect(manifest.license).toBe("MIT");
     expect(manifest.license_url).toBe("https://github.com/sporeintel/spore-acp/blob/main/LICENSE");
     expect(manifest.icon).toBe("./icon.svg");
-    expect(manifest.distribution.npx.package).toBe("spore-acp@0.1.0");
+    expect(manifest.distribution.npx.package).toBe(`spore-acp@${pkg.version}`);
   });
 });

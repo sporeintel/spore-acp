@@ -84,6 +84,23 @@ export function buildCliAuthUrl(appUrl: string, port: number, state: string): st
   return `${base}/auth/cli?port=${port}&state=${encodeURIComponent(state)}&client=${client}`;
 }
 
+function appOrigin(appUrl: string): string | null {
+  try {
+    const parsed = new URL(resolveAppUrl(appUrl));
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedOrigin(origin: string, allowedAppOrigin: string | null): boolean {
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  return allowedAppOrigin !== null && origin === allowedAppOrigin;
+}
+
 function defaultSpawn(command: string, args: string[]): OpenerChild {
   const child = spawn(command, args, {
     detached: true,
@@ -139,14 +156,17 @@ function acceptedKey(value: unknown): string | null {
   return null;
 }
 
-function applyCors(req: IncomingMessage, res: ServerResponse): void {
+function applyCors(
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowedAppOrigin: string | null,
+): void {
   const origin = req.headers.origin;
-  if (typeof origin !== "string" || !ALLOWED_ORIGINS.has(origin)) return;
+  if (typeof origin !== "string" || !isAllowedOrigin(origin, allowedAppOrigin)) return;
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  // Chrome blocks public origins from calling loopback unless the preflight allows it.
   res.setHeader("Access-Control-Allow-Private-Network", "true");
 }
 
@@ -188,6 +208,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 export async function startCliCallbackServer(options: CliCallbackServerOptions): Promise<CliCallbackServer> {
   const appUrl = resolveAppUrl(options.appUrl, options.env);
+  const allowedAppOrigin = appOrigin(appUrl);
   const timeoutMs = options.timeoutMs ?? BROWSER_LOGIN_TIMEOUT_MS;
   const { state } = options;
 
@@ -260,7 +281,7 @@ export async function startCliCallbackServer(options: CliCallbackServerOptions):
 
   async function onRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      applyCors(req, res);
+      applyCors(req, res, allowedAppOrigin);
       const pathname = new URL(req.url ?? "/", `http://${LOOPBACK_HOST}`).pathname;
       if (pathname !== "/callback") {
         sendJson(res, 404, { ok: false, error: "not_found" });
@@ -269,7 +290,7 @@ export async function startCliCallbackServer(options: CliCallbackServerOptions):
 
       if (req.method === "OPTIONS") {
         const origin = req.headers.origin;
-        if (typeof origin === "string" && !ALLOWED_ORIGINS.has(origin)) {
+        if (typeof origin === "string" && !isAllowedOrigin(origin, allowedAppOrigin)) {
           sendJson(res, 403, { ok: false, error: "origin_not_allowed" });
           return;
         }

@@ -289,9 +289,9 @@ export function checkAuth(env: NodeJS.ProcessEnv = process.env): AuthCheckResult
   const config = loadSporeConfig(env);
   const storedKey = config.apiKey?.trim();
   if (storedKey && isValidApiKey(storedKey)) {
-    const serverUrl = config.serverUrl?.trim()
-      ? normalizeServerUrl(config.serverUrl)
-      : DEFAULT_ELP_URL;
+    const serverUrl = normalizeServerUrl(
+      env.SPORE_SERVER_URL?.trim() || config.serverUrl?.trim() || DEFAULT_ELP_URL,
+    );
     if (!isLoopbackUrl(serverUrl) && !allowPlaintextCloud) {
       return {
         authenticated: false,

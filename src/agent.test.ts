@@ -766,6 +766,21 @@ describe("Spore ACP agent", () => {
     expect(AGENT_VERSION.length).toBeGreaterThan(0);
   });
 
+  it("keeps registry/agent.json version and package pin synced with package.json", () => {
+    const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const pkg = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8")) as {
+      version: string;
+    };
+    const manifest = JSON.parse(
+      readFileSync(join(rootDir, "registry", "agent.json"), "utf8"),
+    ) as {
+      version: string;
+      distribution?: { npx?: { package?: string } };
+    };
+    expect(manifest.version).toBe(pkg.version);
+    expect(manifest.distribution?.npx?.package).toBe(`spore-acp@${pkg.version}`);
+  });
+
   it("formats catalog, custom, and BYO model labels cleanly", () => {
     expect(
       formatModelLabel({
@@ -1198,6 +1213,64 @@ describe("Spore ACP agent", () => {
         // Even if Bob signs back in later, sessions pruned on logout do not linger on disk.
         currentAuth = { authenticated: true, source: "env", accountId: "user_bob" };
         expect((await ctx.request("session/list", {})).sessions).toEqual([]);
+      });
+  });
+
+  it("rejects concurrent session/prompt on the same session without overwriting activeTurn", async () => {
+    const sessionDir = makeSessionDir();
+    const mockPi = new MockPiSession();
+    mockPi.holdTurnForCancel = true;
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: () => mockPi,
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        const created = await ctx.request("session/new", {
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+
+        const firstPrompt = ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "First active turn" }],
+        });
+
+        await new Promise((r) => setTimeout(r, 10));
+
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Second overlapping turn" }],
+          }),
+        ).rejects.toMatchObject({
+          code: -32602,
+          data: "A prompt is already active on this session",
+        });
+
+        expect(mockPi.lastPrompt?.message).toBe("First active turn");
+
+        await ctx.notify("session/cancel", { sessionId: created.sessionId });
+        const firstResult = await firstPrompt;
+        expect(firstResult.stopReason).toBe("cancelled");
+
+        mockPi.holdTurnForCancel = false;
+        const nextResult = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Turn after settle" }],
+        });
+        expect(nextResult.stopReason).toBe("end_turn");
+        expect(mockPi.lastPrompt?.message).toBe("Turn after settle");
       });
   });
 });
