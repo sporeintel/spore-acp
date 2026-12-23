@@ -1255,7 +1255,8 @@ describe("Spore ACP agent", () => {
           }),
         ).rejects.toMatchObject({
           code: -32602,
-          data: "A prompt is already active on this session",
+          message: expect.stringContaining("A prompt is already active on this session"),
+          data: { sessionId: created.sessionId },
         });
 
         expect(mockPi.lastPrompt?.message).toBe("First active turn");
@@ -1271,6 +1272,47 @@ describe("Spore ACP agent", () => {
         });
         expect(nextResult.stopReason).toBe("end_turn");
         expect(mockPi.lastPrompt?.message).toBe("Turn after settle");
+      });
+  });
+
+  it("pins SPORE_SERVER_URL in child session env to the validated auth.serverUrl for non-ELP configs", async () => {
+    const sessionDir = makeSessionDir();
+    let receivedEnv: NodeJS.ProcessEnv | undefined;
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env: {
+        SPORE_DAEMON_URL: "http://127.0.0.1:18791",
+      },
+      checkAuthFn: () => ({
+        authenticated: true,
+        source: "config",
+        serverUrl: "http://127.0.0.1:28791",
+        isElp: false,
+        isDirectGateway: false,
+        accountId: "acct_pinned_test",
+      }),
+      createPiSession: (_cwd, sessionEnv, ctx) => {
+        receivedEnv = sessionEnv;
+        return new MockPiSession({ sessionFile: ctx.sessionFile });
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        await ctx.request("session/new", {
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+
+        expect(receivedEnv?.SPORE_SERVER_URL).toBe("http://127.0.0.1:28791");
       });
   });
 });

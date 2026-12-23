@@ -170,6 +170,10 @@ interface PendingRpcRequest {
 const activePiRpcSessions = new Set<PiRpcSession>();
 let piSessionExitHookRegistered = false;
 
+function isChildRunning(child: ChildProcess | null): boolean {
+  return child !== null && child.exitCode === null && child.signalCode === null;
+}
+
 function ensurePiSessionExitHook(): void {
   if (piSessionExitHookRegistered) return;
   piSessionExitHookRegistered = true;
@@ -289,10 +293,12 @@ export class PiRpcSession implements PiSession {
     }
 
     await new Promise((resolve) => setTimeout(resolve, 50));
-    if (child.exitCode !== null) {
+    if (!isChildRunning(child)) {
       activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
-      throw this.exitError ?? new Error(`Pi RPC process exited early with code ${child.exitCode}.`);
+      const reason =
+        child.signalCode !== null ? `signal ${child.signalCode}` : `code ${child.exitCode}`;
+      throw this.exitError ?? new Error(`Pi RPC process exited early with ${reason}.`);
     }
   }
 
@@ -309,11 +315,11 @@ export class PiRpcSession implements PiSession {
     this.rl = null;
     this.rejectAllPending(new Error("Pi RPC session stopped."));
 
-    if (child.exitCode === null) {
+    if (isChildRunning(child)) {
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
-          if (child.exitCode === null) {
+          if (isChildRunning(child)) {
             child.kill("SIGKILL");
           }
           resolve();
@@ -382,7 +388,7 @@ export class PiRpcSession implements PiSession {
 
   private sendCommand(command: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     const stdin = this.child?.stdin;
-    if (!stdin || this.child?.exitCode !== null || stdin.destroyed || stdin.writableEnded) {
+    if (!isChildRunning(this.child) || !stdin || stdin.destroyed || stdin.writableEnded) {
       return Promise.reject(this.exitError ?? new Error("Pi RPC process is not running."));
     }
 
@@ -481,7 +487,7 @@ export class PiRpcSession implements PiSession {
 
   private writeRaw(payload: Record<string, unknown>): void {
     const stdin = this.child?.stdin;
-    if (!stdin || this.child?.exitCode !== null || stdin.destroyed || stdin.writableEnded) return;
+    if (!isChildRunning(this.child) || !stdin || stdin.destroyed || stdin.writableEnded) return;
     try {
       stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
         if (!err) return;
@@ -531,7 +537,7 @@ export class PiRpcSession implements PiSession {
     this.pending.clear();
     const child = this.child;
     this.child = null;
-    if (child && child.exitCode === null) {
+    if (child && isChildRunning(child)) {
       try {
         child.kill("SIGTERM");
       } catch {

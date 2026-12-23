@@ -296,7 +296,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     }
 
     if (auth.source !== "desktop-daemon") {
-      if (auth.isElp && auth.serverUrl && !sanitizedEnv.SPORE_SERVER_URL?.trim()) {
+      if (auth.serverUrl) {
         sanitizedEnv.SPORE_SERVER_URL = auth.serverUrl;
       }
       return sanitizedEnv;
@@ -673,7 +673,10 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     }
 
     if (session.activeTurn !== null) {
-      throw RequestError.invalidParams("A prompt is already active on this session");
+      throw RequestError.invalidParams(
+        { sessionId: session.id },
+        "A prompt is already active on this session",
+      );
     }
 
     const { message, images } = promptBlocksToPiInput(params.prompt);

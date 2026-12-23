@@ -116,4 +116,48 @@ setTimeout(() => {
       process.removeListener("uncaughtException", onUncaught);
     }
   });
+
+  it("fails fast without writing to stdin when the child was terminated by a signal (signalCode = SIGKILL)", async () => {
+    const { dir, entryPath, extPath } = makeMockPiScript(`
+setInterval(() => {}, 10_000);
+`);
+
+    const session = new PiRpcSession({
+      cwd: dir,
+      piEntryPath: entryPath,
+      piSporeExtensionPath: extPath,
+      commandTimeoutMs: 500,
+    });
+    sessions.push(session);
+    await session.start();
+
+    const internal = session as unknown as {
+      child: {
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        stdin: { write: (...args: unknown[]) => boolean };
+        kill: (signal: NodeJS.Signals) => boolean;
+      } | null;
+      writeRaw: (payload: Record<string, unknown>) => void;
+    };
+    expect(internal.child).not.toBeNull();
+
+    let writesAfterSignal = 0;
+    const origWrite = internal.child!.stdin.write.bind(internal.child!.stdin);
+    internal.child!.stdin.write = (...args: unknown[]) => {
+      writesAfterSignal += 1;
+      return origWrite(...args);
+    };
+
+    // Simulate a signal-terminated child where exitCode is null and signalCode is SIGKILL.
+    Object.defineProperty(internal.child!, "exitCode", { value: null, configurable: true });
+    Object.defineProperty(internal.child!, "signalCode", { value: "SIGKILL", configurable: true });
+
+    await expect(session.getState()).rejects.toThrow(/Pi RPC process is not running/i);
+    internal.writeRaw({ type: "extension_ui_response", id: "ui_sigkill", cancelled: true });
+    expect(writesAfterSignal).toBe(0);
+
+    // Cleanly terminate the real child process before teardown.
+    internal.child!.kill("SIGKILL");
+  });
 });

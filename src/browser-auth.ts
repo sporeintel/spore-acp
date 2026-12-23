@@ -86,7 +86,7 @@ export function buildCliAuthUrl(appUrl: string, port: number, state: string): st
 
 function appOrigin(appUrl: string): string | null {
   try {
-    const parsed = new URL(resolveAppUrl(appUrl));
+    const parsed = new URL(appUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
