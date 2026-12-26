@@ -73,24 +73,56 @@ interface OpenerChild {
 
 export type OpenerSpawn = (command: string, args: string[]) => OpenerChild;
 
+const SAFE_HTTPS_HOST_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])$/i;
+
+export function parseSafeHttpUrl(raw: string, label = "App URL"): URL {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    throw new Error(`${label} is not a valid URL: ${raw}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${label} is not a valid URL: ${raw}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain credentials.`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol === "http:") {
+    if (host !== "localhost" && host !== "127.0.0.1") {
+      throw new Error(`${label} must use https unless targeting localhost or 127.0.0.1.`);
+    }
+    return parsed;
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`${label} must use https (or http for localhost/127.0.0.1).`);
+  }
+  if (!SAFE_HTTPS_HOST_RE.test(host)) {
+    throw new Error(`${label} has an invalid hostname: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
 export function resolveAppUrl(explicit?: string, env: NodeJS.ProcessEnv = process.env): string {
   const raw = explicit?.trim() || env.SPORE_APP_URL?.trim() || DEFAULT_APP_URL;
-  return raw.replace(/\/+$/, "");
+  return parseSafeHttpUrl(raw, "App URL").origin;
 }
 
 export function buildCliAuthUrl(appUrl: string, port: number, state: string): string {
-  const base = resolveAppUrl(appUrl);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid callback port: ${port}`);
+  }
+  const parsed = parseSafeHttpUrl(appUrl || DEFAULT_APP_URL, "App URL");
   const client = encodeURIComponent(CLI_CLIENT_NAME);
-  return `${base}/auth/cli?port=${port}&state=${encodeURIComponent(state)}&client=${client}`;
+  return `${parsed.origin}/auth/cli?port=${port}&state=${encodeURIComponent(state)}&client=${client}`;
 }
 
 function appOrigin(appUrl: string): string | null {
   try {
-    const parsed = new URL(appUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return parsed.origin;
+    return parseSafeHttpUrl(appUrl, "App URL").origin;
   } catch {
     return null;
   }
@@ -118,8 +150,9 @@ function defaultSpawn(command: string, args: string[]): OpenerChild {
 }
 
 export function openerCommand(platformName: NodeJS.Platform, url: string): [string, string[]] {
+  parseSafeHttpUrl(url, "Browser URL");
   if (platformName === "darwin") return ["open", [url]];
-  if (platformName === "win32") return ["cmd", ["/c", "start", "", url]];
+  if (platformName === "win32") return ["rundll32.exe", ["url.dll,FileProtocolHandler", url]];
   return ["xdg-open", [url]];
 }
 
@@ -128,7 +161,13 @@ export function openUrlBestEffort(
   spawnImpl: OpenerSpawn = defaultSpawn,
   platformName: NodeJS.Platform = platform(),
 ): void {
-  const [command, args] = openerCommand(platformName, url);
+  let command: string;
+  let args: string[];
+  try {
+    [command, args] = openerCommand(platformName, url);
+  } catch {
+    return;
+  }
   try {
     const child = spawnImpl(command, args);
     child.on("error", () => {

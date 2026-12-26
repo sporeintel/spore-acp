@@ -787,6 +787,45 @@ describe("auth helpers", () => {
     expect(saved.apiKey).toBe(rawSecret);
   });
 
+  it("rejects unsafe SPORE_APP_URL values during cloud login without invoking browserLogin", async () => {
+    const home = makeTempHome();
+    let browserCalled = false;
+
+    for (const badAppUrl of [
+      "http://evil.example",
+      "file:///tmp/app",
+      "https://app.sporeintel.com&calc.exe",
+    ]) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let captured = "";
+      output.on("data", (chunk) => {
+        captured += chunk.toString();
+      });
+      input.write("3\na\n");
+      input.end();
+
+      const ok = await runTerminalLogin({
+        input,
+        output,
+        env: {
+          HOME: home,
+          [ALLOW_PLAINTEXT_CLOUD_ENV_VAR]: "1",
+          SPORE_APP_URL: badAppUrl,
+        },
+        fetchImpl: async () => new Response("down", { status: 503 }),
+        browserLogin: async () => {
+          browserCalled = true;
+          return "sk_spore_should_not_run";
+        },
+      });
+
+      expect(ok).toBe(false);
+      expect(captured).toContain("Login failed:");
+    }
+    expect(browserCalled).toBe(false);
+  });
+
   it("W2-P1-20: runTerminalLogout clears saved config, notifies daemon reset, and prunes persisted sessions", async () => {
     const home = makeTempHome();
     const dataDir = join(home, "spore-data");
