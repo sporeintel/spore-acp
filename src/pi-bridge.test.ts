@@ -160,4 +160,62 @@ setInterval(() => {}, 10_000);
     // Cleanly terminate the real child process before teardown.
     internal.child!.kill("SIGKILL");
   });
+
+  it("W3-P1-29: emits process_exit exactly once when stop() terminates a live child", async () => {
+    const { dir, entryPath, extPath } = makeMockPiScript(`
+setInterval(() => {}, 10_000);
+`);
+
+    const session = new PiRpcSession({
+      cwd: dir,
+      piEntryPath: entryPath,
+      piSporeExtensionPath: extPath,
+      commandTimeoutMs: 500,
+    });
+    sessions.push(session);
+
+    const exitEvents: Array<Record<string, unknown>> = [];
+    session.onEvent((event) => {
+      if (event.type === "process_exit") {
+        exitEvents.push(event);
+      }
+    });
+
+    await session.start();
+    await Promise.all([session.stop(), session.stop()]);
+    await session.stop();
+
+    expect(exitEvents).toHaveLength(1);
+    expect(exitEvents[0]?.type).toBe("process_exit");
+  });
+
+  it("W3-P1-29: emits process_exit once when stop() falls back to SIGKILL on a child ignoring SIGTERM", async () => {
+    const { dir, entryPath, extPath } = makeMockPiScript(`
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 10_000);
+`);
+
+    const session = new PiRpcSession({
+      cwd: dir,
+      piEntryPath: entryPath,
+      piSporeExtensionPath: extPath,
+      commandTimeoutMs: 500,
+    });
+    sessions.push(session);
+
+    const exitEvents: Array<Record<string, unknown>> = [];
+    session.onEvent((event) => {
+      if (event.type === "process_exit") {
+        exitEvents.push(event);
+      }
+    });
+
+    await session.start();
+    await session.stop();
+    // Wait briefly to confirm late OS exit does not emit a duplicate process_exit.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(exitEvents).toHaveLength(1);
+    expect(exitEvents[0]?.type).toBe("process_exit");
+  });
 });

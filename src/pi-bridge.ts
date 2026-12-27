@@ -199,6 +199,8 @@ export class PiRpcSession implements PiSession {
   private stderrBuffer = "";
   private exitError: Error | null = null;
   private mcpServersFile: string | null = null;
+  private emitChildExit: ((payload: Record<string, unknown>, error: Error) => void) | null = null;
+  private stopPromise: Promise<void> | null = null;
 
   constructor(options: PiRpcSessionOptions) {
     this.options = options;
@@ -265,24 +267,33 @@ export class PiRpcSession implements PiSession {
       process.stderr.write(`[spore-acp] Pi RPC stdin error: ${err.message}\n`);
     });
 
-    child.once("error", (err) => {
-      const wrapped = new Error(`Pi RPC process error: ${err.message}`);
-      this.exitError = wrapped;
+    let childExited = false;
+    const notifyChildExit = (payload: Record<string, unknown>, error: Error) => {
+      if (childExited) return;
+      childExited = true;
+      if (this.child === child) {
+        this.child = null;
+      }
+      if (this.emitChildExit === notifyChildExit) {
+        this.emitChildExit = null;
+      }
+      this.exitError = error;
       activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
-      this.rejectAllPending(wrapped);
-      this.emit({ type: "process_exit", error: wrapped.message });
+      this.rejectAllPending(error);
+      this.emit({ type: "process_exit", ...payload });
+    };
+    this.emitChildExit = notifyChildExit;
+
+    child.once("error", (err) => {
+      const wrapped = new Error(`Pi RPC process error: ${err.message}`);
+      notifyChildExit({ error: wrapped.message }, wrapped);
     });
 
     child.once("exit", (code, signal) => {
-      if (this.child !== child) return;
       const reason = signal ? `signal ${signal}` : `code ${code ?? 0}`;
       const wrapped = new Error(`Pi RPC process exited (${reason})`);
-      this.exitError = wrapped;
-      activePiRpcSessions.delete(this);
-      this.cleanupMcpFile();
-      this.rejectAllPending(wrapped);
-      this.emit({ type: "process_exit", code, signal });
+      notifyChildExit({ code, signal }, wrapped);
     });
 
     if (child.stdout) {
@@ -303,9 +314,14 @@ export class PiRpcSession implements PiSession {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+
     activePiRpcSessions.delete(this);
     this.cleanupMcpFile();
     const child = this.child;
+    const notifyExit = this.emitChildExit;
     if (!child) {
       return;
     }
@@ -313,23 +329,59 @@ export class PiRpcSession implements PiSession {
 
     this.rl?.close();
     this.rl = null;
-    this.rejectAllPending(new Error("Pi RPC session stopped."));
+    const stopError = new Error("Pi RPC session stopped.");
+    this.rejectAllPending(stopError);
 
-    if (isChildRunning(child)) {
-      child.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (isChildRunning(child)) {
-            child.kill("SIGKILL");
+    let pendingStop: Promise<void> | null = null;
+    pendingStop = (async () => {
+      let sentSigkill = false;
+      try {
+        if (isChildRunning(child)) {
+          let signaled = false;
+          try {
+            child.kill("SIGTERM");
+            signaled = true;
+          } catch {
+            // Process may have exited before SIGTERM was delivered.
           }
-          resolve();
-        }, 1500);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+          if (signaled && isChildRunning(child)) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                if (isChildRunning(child)) {
+                  sentSigkill = true;
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {
+                    // Process may have exited before SIGKILL was delivered.
+                  }
+                }
+                resolve();
+              }, 1500);
+              timer.unref?.();
+              child.once("exit", () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+          }
+        }
+        notifyExit?.(
+          {
+            code: child.exitCode,
+            signal: child.signalCode ?? (sentSigkill ? "SIGKILL" : "SIGTERM"),
+            stopped: true,
+          },
+          stopError,
+        );
+      } finally {
+        if (this.stopPromise === pendingStop) {
+          this.stopPromise = null;
+        }
+      }
+    })();
+
+    this.stopPromise = pendingStop;
+    return pendingStop;
   }
 
   onEvent(listener: PiEventListener): () => void {
@@ -537,6 +589,7 @@ export class PiRpcSession implements PiSession {
     this.pending.clear();
     const child = this.child;
     this.child = null;
+    this.emitChildExit = null;
     if (child && isChildRunning(child)) {
       try {
         child.kill("SIGTERM");

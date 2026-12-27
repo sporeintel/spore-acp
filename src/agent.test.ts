@@ -1315,4 +1315,423 @@ describe("Spore ACP agent", () => {
         expect(receivedEnv?.SPORE_SERVER_URL).toBe("http://127.0.0.1:28791");
       });
   });
+
+  it("W3-P0-5: preserves persisted and active sessions across transient DirectGateway and /v1/daemon/status blips and ELP blips", async () => {
+    const tempHome = makeSessionDir();
+    const sessionDir = makeSessionDir();
+    const dataDir = join(tempHome, "spore-data");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_blip_tok\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_blip_key" }),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      HOME: tempHome,
+      SPORE_DATA_DIR: dataDir,
+    };
+
+    let mode: "healthy" | "healthz_down" | "status_down" = "healthy";
+    const mockPi = new MockPiSession();
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+          if (mode === "healthz_down") {
+            throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
+          }
+          return new Response(JSON.stringify({ ok: true, linked: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (target === `${DEFAULT_DIRECT_URL}/v1/daemon/status`) {
+          if (mode === "status_down") {
+            return new Response("busy", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({ running: true, linked: true, user_id: "usr_alice" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+      createPiSession: () => mockPi,
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        const created = await ctx.request("session/new", {
+          cwd: tempHome,
+          mcpServers: [],
+        });
+
+        // Start a long-running prompt so we also verify transient blips do not kill active Pi mid-turn.
+        mockPi.holdTurnForCancel = true;
+        const inFlightPrompt = ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Keep working through daemon blip" }],
+        });
+        await new Promise((r) => setTimeout(r, 10));
+
+        // 1) DirectGateway /healthz fails during background auth/status and session/list.
+        mode = "healthz_down";
+        expect(await ctx.request("auth/status", {})).toEqual({ state: "unauthenticated" });
+        await expect(ctx.request("session/list", {})).rejects.toMatchObject({ code: -32000 });
+        expect(mockPi.stopped).toBe(false);
+
+        // 2) /healthz recovers with linked: true, but /v1/daemon/status fails with 503.
+        mode = "status_down";
+        expect(await ctx.request("auth/status", {})).toEqual({ state: "unauthenticated" });
+        await expect(ctx.request("session/list", {})).rejects.toMatchObject({ code: -32000 });
+        expect(mockPi.stopped).toBe(false);
+
+        // 3) Daemon fully recovers -> persisted session is STILL intact and active Pi stayed alive!
+        mode = "healthy";
+        expect(await ctx.request("auth/status", {})).toEqual({ state: "authenticated" });
+        const listed = await ctx.request("session/list", {});
+        expect(listed.sessions.map((s) => s.sessionId)).toEqual([created.sessionId]);
+        expect(mockPi.stopped).toBe(false);
+
+        await ctx.notify("session/cancel", { sessionId: created.sessionId });
+        await expect(inFlightPrompt).resolves.toEqual({ stopReason: "cancelled" });
+      });
+
+    // Also verify elp_unavailable does not kill an active Pi session or wipe persisted sessions.
+    const elpSessionDir = makeSessionDir();
+    let elpAuth: {
+      authenticated: boolean;
+      source?: "env";
+      accountId?: string;
+      reason?: "elp_unavailable";
+    } = { authenticated: true, source: "env", accountId: "user_elp_alice" };
+    const elpPi = new MockPiSession();
+
+    const elpAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir: elpSessionDir,
+      checkAuthFn: () => elpAuth,
+      createPiSession: () => elpPi,
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(elpAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        const created = await ctx.request("session/new", {
+          cwd: tempHome,
+          mcpServers: [],
+        });
+
+        elpPi.holdTurnForCancel = true;
+        const turnPromise = ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "In flight during ELP blip" }],
+        });
+        await new Promise((r) => setTimeout(r, 10));
+
+        elpAuth = { authenticated: false, reason: "elp_unavailable" };
+        expect(await ctx.request("auth/status", {})).toEqual({ state: "unauthenticated" });
+        await expect(ctx.request("session/list", {})).rejects.toMatchObject({ code: -32000 });
+        expect(elpPi.stopped).toBe(false);
+
+        elpAuth = { authenticated: true, source: "env", accountId: "user_elp_alice" };
+        const listed = await ctx.request("session/list", {});
+        expect(listed.sessions.map((s) => s.sessionId)).toEqual([created.sessionId]);
+
+        await ctx.notify("session/cancel", { sessionId: created.sessionId });
+        await expect(turnPromise).resolves.toEqual({ stopReason: "cancelled" });
+      });
+  });
+
+  it("W3-P1-28: fails closed when no Spore models are available or Spore model activation fails (never falls back to third-party providers)", async () => {
+    const sessionDir = makeSessionDir();
+
+    // Case 1: Only third-party models returned by Pi -> must stop Pi and reject session/new.
+    const thirdPartyOnlyPi = new MockPiSession();
+    thirdPartyOnlyPi.currentModel = {
+      provider: "anthropic",
+      id: "claude-sonnet-4",
+      name: "Claude Sonnet 4",
+    };
+    thirdPartyOnlyPi.availableModels = [
+      { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" },
+      { provider: "openai", id: "gpt-4.1", name: "GPT-4.1" },
+    ];
+
+    const emptyCatalogAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: () => thirdPartyOnlyPi,
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(emptyCatalogAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        await expect(
+          ctx.request("session/new", { cwd: process.cwd(), mcpServers: [] }),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("No Spore models are currently available"),
+        });
+        expect(thirdPartyOnlyPi.stopped).toBe(true);
+      });
+
+    // Case 2: Spore models exist, Pi starts on a third-party model, and setModel("spore", ...) fails ->
+    // must stop Pi and fail closed instead of silently running on the third-party default model.
+    const failingSwitchPi = new MockPiSession();
+    failingSwitchPi.currentModel = {
+      provider: "anthropic",
+      id: "claude-sonnet-4",
+      name: "Claude Sonnet 4",
+    };
+    failingSwitchPi.availableModels = [
+      { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" },
+      { provider: "spore", id: "qwen3-coder-30b:64k", name: "Qwen3 Coder 30B 64k" },
+    ];
+    failingSwitchPi.setModel = async () => {
+      throw new Error("model switch rejected");
+    };
+
+    const failedSwitchAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir: makeSessionDir(),
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: () => failingSwitchPi,
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(failedSwitchAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        await expect(
+          ctx.request("session/new", { cwd: process.cwd(), mcpServers: [] }),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("Failed to activate a Spore model"),
+        });
+        expect(failingSwitchPi.stopped).toBe(true);
+      });
+  });
+
+  it("W3-P1-29: settles in-flight session/prompt promises on abort failure/timeout, session/close, MCP restart, and cleanupAllSessions", async () => {
+    // 1) session/cancel when pi.abort() fails/times out -> settles prompt as cancelled and stops hung Pi.
+    {
+      const sessionDir = makeSessionDir();
+      const createdPis: MockPiSession[] = [];
+      const agentApp = createSporeAgent({
+        scriptPath: "/abs/spore-acp/dist/index.js",
+        sessionDir,
+        checkAuthFn: () => ({ authenticated: true, source: "env" }),
+        createPiSession: (_cwd, _env, ctx) => {
+          const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+          createdPis.push(pi);
+          return pi;
+        },
+      });
+
+      await client()
+        .onNotification("session/update", () => {})
+        .connectWith(agentApp, async (ctx) => {
+          await ctx.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "test-client", version: "0.0.1" },
+          });
+          const created = await ctx.request("session/new", {
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+
+          const firstPi = createdPis[0]!;
+          firstPi.holdTurnForCancel = true;
+          firstPi.abort = async () => {
+            throw new Error('Pi RPC command "abort" timed out after 50ms.');
+          };
+
+          const promptPromise = ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Hung turn" }],
+          });
+          await new Promise((r) => setTimeout(r, 10));
+
+          await ctx.notify("session/cancel", { sessionId: created.sessionId });
+          await expect(promptPromise).resolves.toEqual({ stopReason: "cancelled" });
+          await new Promise((r) => setTimeout(r, 10));
+          expect(firstPi.stopped).toBe(true);
+
+          // Session can be cleanly resumed with a fresh Pi child after killing the hung one.
+          await ctx.request("session/resume", {
+            sessionId: created.sessionId,
+            cwd: process.cwd(),
+          });
+          expect(createdPis).toHaveLength(2);
+          const recovered = await ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Recovered turn" }],
+          });
+          expect(recovered.stopReason).toBe("end_turn");
+        });
+    }
+
+    // 2) session/close while prompt is in flight and pi.abort() does not emit agent_settled.
+    {
+      const sessionDir = makeSessionDir();
+      const mockPi = new MockPiSession();
+      mockPi.holdTurnForCancel = true;
+      mockPi.abort = async () => {};
+
+      const agentApp = createSporeAgent({
+        scriptPath: "/abs/spore-acp/dist/index.js",
+        sessionDir,
+        checkAuthFn: () => ({ authenticated: true, source: "env" }),
+        createPiSession: () => mockPi,
+      });
+
+      await client()
+        .onNotification("session/update", () => {})
+        .connectWith(agentApp, async (ctx) => {
+          await ctx.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "test-client", version: "0.0.1" },
+          });
+          const created = await ctx.request("session/new", {
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+
+          const promptPromise = ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Turn interrupted by close" }],
+          });
+          await new Promise((r) => setTimeout(r, 10));
+
+          await ctx.request("session/close", { sessionId: created.sessionId });
+          await expect(promptPromise).resolves.toEqual({ stopReason: "cancelled" });
+          expect(mockPi.stopped).toBe(true);
+        });
+    }
+
+    // 3) MCP-restart teardown during session/resume settles in-flight prompt even if abort fails.
+    {
+      const sessionDir = makeSessionDir();
+      const createdPis: MockPiSession[] = [];
+      const agentApp = createSporeAgent({
+        scriptPath: "/abs/spore-acp/dist/index.js",
+        sessionDir,
+        checkAuthFn: () => ({ authenticated: true, source: "env" }),
+        createPiSession: (_cwd, _env, ctx) => {
+          const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+          createdPis.push(pi);
+          return pi;
+        },
+      });
+
+      await client()
+        .onNotification("session/update", () => {})
+        .connectWith(agentApp, async (ctx) => {
+          await ctx.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "test-client", version: "0.0.1" },
+          });
+          const created = await ctx.request("session/new", {
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+
+          createdPis[0]!.holdTurnForCancel = true;
+          createdPis[0]!.abort = async () => {
+            throw new Error("abort failed");
+          };
+
+          const promptPromise = ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Turn interrupted by MCP restart" }],
+          });
+          await new Promise((r) => setTimeout(r, 10));
+
+          await ctx.request("session/resume", {
+            sessionId: created.sessionId,
+            cwd: process.cwd(),
+            mcpServers: [
+              {
+                type: "http",
+                name: "new-mcp",
+                url: "https://mcp.example.com",
+                headers: [],
+              },
+            ],
+          });
+
+          await expect(promptPromise).resolves.toEqual({ stopReason: "cancelled" });
+          expect(createdPis[0]!.stopped).toBe(true);
+          expect(createdPis).toHaveLength(2);
+        });
+    }
+
+    // 4) cleanupAllSessions (triggered by account switch) settles in-flight prompt as cancelled.
+    {
+      const sessionDir = makeSessionDir();
+      let currentAuth = { authenticated: true, source: "env" as const, accountId: "user_alice" };
+      const mockPi = new MockPiSession();
+      mockPi.holdTurnForCancel = true;
+
+      const agentApp = createSporeAgent({
+        scriptPath: "/abs/spore-acp/dist/index.js",
+        sessionDir,
+        checkAuthFn: () => currentAuth,
+        createPiSession: () => mockPi,
+      });
+
+      await client()
+        .onNotification("session/update", () => {})
+        .connectWith(agentApp, async (ctx) => {
+          await ctx.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "test-client", version: "0.0.1" },
+          });
+          const created = await ctx.request("session/new", {
+            cwd: process.cwd(),
+            mcpServers: [],
+          });
+
+          const promptPromise = ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Turn interrupted by account switch" }],
+          });
+          await new Promise((r) => setTimeout(r, 10));
+
+          currentAuth = { authenticated: true, source: "env" as const, accountId: "user_bob" };
+          await ctx.request("auth/status", {});
+
+          await expect(promptPromise).resolves.toEqual({ stopReason: "cancelled" });
+          expect(mockPi.stopped).toBe(true);
+        });
+    }
+  });
 });

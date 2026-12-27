@@ -258,12 +258,13 @@ describe("auth helpers", () => {
     // Sync checkAuth does not falsely authenticate from a token file alone.
     expect(checkAuth(env).authenticated).toBe(false);
 
-    // Stale token files when Spore Desktop is NOT running -> unauthenticated.
+    // Stale token files when Spore Desktop is NOT running -> direct_unavailable (transient, not logged out).
     const downFetch: typeof fetch = async () => {
       throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
     };
     await expect(checkAuthAsync(env, { fetchImpl: downFetch })).resolves.toMatchObject({
       authenticated: false,
+      reason: "direct_unavailable",
     });
 
     // Live DirectGateway (/healthz 200 OK) + proxy_keys.json sk_local_ -> authenticated via desktop-daemon.
@@ -968,5 +969,108 @@ describe("detectDirectGatewayHealth", () => {
     await expect(
       detectDirectGatewayHealth({ fetchImpl: timeoutFetch, timeoutMs: 30 }),
     ).resolves.toBe(false);
+  });
+
+  it("W3-P0-5: returns direct_unavailable on DirectGateway health failure or /v1/daemon/status hiccup instead of falling back to local accountId", async () => {
+    const home = makeTempHome();
+    const dataDir = join(home, "daemon-data");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_blip_tok\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_blip_scoped_key" }),
+      "utf8",
+    );
+    const env: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
+
+    // 1) /healthz timeout (e.g. GGUF mmap stall > 1s) -> direct_unavailable, not unauthenticated.
+    const stallFetch: typeof fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    const stalled = await checkAuthAsync(env, { fetchImpl: stallFetch, timeoutMs: 25 });
+    expect(stalled.authenticated).toBe(false);
+    expect(stalled.reason).toBe("direct_unavailable");
+
+    // 2) Explicit DirectGateway API key config with unreachable daemon -> direct_unavailable.
+    const directKeyDown = await checkAuthAsync(
+      {
+        HOME: home,
+        SPORE_API_KEY: "sk_local_direct_key",
+        SPORE_SERVER_URL: DEFAULT_DIRECT_URL,
+      },
+      {
+        fetchImpl: async () => {
+          throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
+        },
+      },
+    );
+    expect(directKeyDown.authenticated).toBe(false);
+    expect(directKeyDown.reason).toBe("direct_unavailable");
+
+    // 3) SPORE_DAEMON_URL configured without token files yet while daemon is restarting -> direct_unavailable.
+    const emptyDataDir = join(home, "empty-daemon-data");
+    mkdirSync(emptyDataDir, { recursive: true });
+    const daemonUrlDown = await checkAuthAsync(
+      {
+        HOME: home,
+        SPORE_DATA_DIR: emptyDataDir,
+        SPORE_DAEMON_URL: DEFAULT_DIRECT_URL,
+      },
+      {
+        fetchImpl: async () => {
+          throw new Error("connect ECONNREFUSED 127.0.0.1:18791");
+        },
+      },
+    );
+    expect(daemonUrlDown.authenticated).toBe(false);
+    expect(daemonUrlDown.reason).toBe("direct_unavailable");
+
+    // 4) /healthz returns 200 { ok: true, linked: true } while /v1/daemon/status fails (503) ->
+    // MUST return direct_unavailable and NEVER silently fall back to deriveAccountId("direct", ...).
+    const status503Fetch: typeof fetch = async (url) => {
+      const target = String(url);
+      if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+        return new Response(JSON.stringify({ ok: true, linked: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target === `${DEFAULT_DIRECT_URL}/v1/daemon/status`) {
+        return new Response("temporarily unavailable", { status: 503 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const statusFailed = await checkAuthAsync(env, { fetchImpl: status503Fetch });
+    expect(statusFailed.authenticated).toBe(false);
+    expect(statusFailed.reason).toBe("direct_unavailable");
+    expect(statusFailed.accountId).toBeUndefined();
+
+    // 5) /healthz returns 200 { ok: true, linked: true } while /v1/daemon/status times out -> direct_unavailable.
+    const statusTimeoutFetch: typeof fetch = (url, init) => {
+      const target = String(url);
+      if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, linked: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return stallFetch(url, init);
+    };
+    const statusTimedOut = await checkAuthAsync(env, {
+      fetchImpl: statusTimeoutFetch,
+      timeoutMs: 25,
+    });
+    expect(statusTimedOut.authenticated).toBe(false);
+    expect(statusTimedOut.reason).toBe("direct_unavailable");
+    expect(statusTimedOut.accountId).toBeUndefined();
   });
 });
