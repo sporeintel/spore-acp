@@ -67,6 +67,7 @@ export type PiEventListener = (event: Record<string, unknown>) => void;
 export interface PiSession {
   start(): Promise<void>;
   stop(): Promise<void>;
+  isRunning?(): boolean;
   onEvent(listener: PiEventListener): () => void;
   getState(): Promise<PiSessionState>;
   getMessages(): Promise<PiSessionMessage[]>;
@@ -174,6 +175,29 @@ function isChildRunning(child: ChildProcess | null): boolean {
   return child !== null && child.exitCode === null && child.signalCode === null;
 }
 
+function signalProcessGroup(pid: number | undefined, signal: NodeJS.Signals): boolean {
+  if (process.platform === "win32" || typeof pid !== "number" || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function signalChildProcessTree(child: ChildProcess, signal: NodeJS.Signals): boolean {
+  if (signalProcessGroup(child.pid, signal)) {
+    return true;
+  }
+  try {
+    return child.kill(signal);
+  } catch {
+    return false;
+  }
+}
+
 function ensurePiSessionExitHook(): void {
   if (piSessionExitHookRegistered) return;
   piSessionExitHookRegistered = true;
@@ -204,6 +228,10 @@ export class PiRpcSession implements PiSession {
 
   constructor(options: PiRpcSessionOptions) {
     this.options = options;
+  }
+
+  isRunning(): boolean {
+    return isChildRunning(this.child);
   }
 
   async start(): Promise<void> {
@@ -242,6 +270,7 @@ export class PiRpcSession implements PiSession {
         cwd: this.options.cwd,
         env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
+        ...(process.platform !== "win32" ? { detached: true } : {}),
       });
     } catch (err) {
       this.cleanupMcpFile();
@@ -280,6 +309,7 @@ export class PiRpcSession implements PiSession {
       this.exitError = error;
       activePiRpcSessions.delete(this);
       this.cleanupMcpFile();
+      signalProcessGroup(child.pid, "SIGTERM");
       this.rejectAllPending(error);
       this.emit({ type: "process_exit", ...payload });
     };
@@ -337,23 +367,13 @@ export class PiRpcSession implements PiSession {
       let sentSigkill = false;
       try {
         if (isChildRunning(child)) {
-          let signaled = false;
-          try {
-            child.kill("SIGTERM");
-            signaled = true;
-          } catch {
-            // Process may have exited before SIGTERM was delivered.
-          }
+          const signaled = signalChildProcessTree(child, "SIGTERM");
           if (signaled && isChildRunning(child)) {
             await new Promise<void>((resolve) => {
               const timer = setTimeout(() => {
                 if (isChildRunning(child)) {
                   sentSigkill = true;
-                  try {
-                    child.kill("SIGKILL");
-                  } catch {
-                    // Process may have exited before SIGKILL was delivered.
-                  }
+                  signalChildProcessTree(child, "SIGKILL");
                 }
                 resolve();
               }, 1500);
@@ -591,11 +611,7 @@ export class PiRpcSession implements PiSession {
     this.child = null;
     this.emitChildExit = null;
     if (child && isChildRunning(child)) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Best-effort child shutdown during process exit.
-      }
+      signalChildProcessTree(child, "SIGTERM");
     }
   }
 

@@ -86,20 +86,24 @@ async function main(): Promise<void> {
 
   const onSigTerm = () => handleShutdownSignal(143);
   const onSigInt = () => handleShutdownSignal(130);
+  const onSigHup = () => handleShutdownSignal(129);
   process.once("SIGTERM", onSigTerm);
   process.once("SIGINT", onSigInt);
+  process.once("SIGHUP", onSigHup);
 
   try {
     await connection.closed;
   } finally {
     process.off("SIGTERM", onSigTerm);
     process.off("SIGINT", onSigInt);
+    process.off("SIGHUP", onSigHup);
     cleanupAllMcpServersFiles();
     await stopAllPiRpcSessions().catch(() => {});
   }
 }
 
 main().catch((err) => {
+  cleanupAllMcpServersFiles();
   process.stderr.write(`[spore-acp] fatal: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
   process.exit(1);
 });

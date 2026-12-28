@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@agentclientprotocol/sdk";
@@ -12,6 +12,7 @@ import {
   readMcpServersFile,
   resolveDefaultMcpExposure,
   sanitizeMcpServerName,
+  sweepStaleMcpServersFiles,
   translateAcpMcpServers,
   writeMcpServersFile,
 } from "./mcp-config.js";
@@ -262,5 +263,73 @@ describe("mcp-config", () => {
     cleanupAllMcpServersFiles();
     expect(existsSync(first)).toBe(false);
     expect(existsSync(second)).toBe(false);
+  });
+
+  it("W3-P1-31: sweeps stale orphaned and expired .spore-acp-mcp-*.json files while preserving live/active files and symlinks", () => {
+    const flatDir = makeTempDir();
+    const sessionBaseDir = makeTempDir();
+    const accountDir = join(sessionBaseDir, "user_alice");
+    mkdirSync(accountDir, { recursive: true });
+
+    const servers = translateAcpMcpServers([
+      {
+        type: "http",
+        name: "adj-slack",
+        url: "https://slack.example.com/mcp",
+        headers: [{ name: "Authorization", value: "Bearer secret" }],
+      },
+    ]);
+
+    // Active file owned by this process must NEVER be swept, even if old.
+    const activeFile = writeMcpServersFile(servers, { dir: accountDir });
+    const nowMs = Date.now();
+    const oldTime = new Date(nowMs - 48 * 60 * 60 * 1000);
+    utimesSync(activeFile, oldTime, oldTime);
+
+    // Dead PID orphan in flat dir and inside account subdir.
+    const deadFlatFile = join(flatDir, ".spore-acp-mcp-999991-dead.json");
+    const deadSubdirFile = join(accountDir, ".spore-acp-mcp-999992-dead.json");
+    writeFileSync(deadFlatFile, '{"version":1,"servers":[]}\n', { mode: 0o600 });
+    writeFileSync(deadSubdirFile, '{"version":1,"servers":[]}\n', { mode: 0o600 });
+
+    // Live PID file that is fresh -> must be preserved.
+    const liveFreshFile = join(accountDir, ".spore-acp-mcp-424242-live.json");
+    writeFileSync(liveFreshFile, '{"version":1,"servers":[]}\n', { mode: 0o600 });
+
+    // Live PID file that is expired past maxAgeMs -> must be swept.
+    const liveExpiredFile = join(flatDir, ".spore-acp-mcp-424242-expired.json");
+    writeFileSync(liveExpiredFile, '{"version":1,"servers":[]}\n', { mode: 0o600 });
+    utimesSync(liveExpiredFile, oldTime, oldTime);
+
+    // Unrelated session metadata file must not be touched.
+    const sessionMeta = join(accountDir, "sess-1.json");
+    writeFileSync(sessionMeta, '{"sessionId":"sess-1"}\n', "utf8");
+
+    // Symlink matching the temp filename must NOT be followed or unlinked.
+    const targetFile = join(flatDir, "do-not-delete.txt");
+    writeFileSync(targetFile, "keep", "utf8");
+    const symlinkPath = join(flatDir, ".spore-acp-mcp-999993-link.json");
+    symlinkSync(targetFile, symlinkPath);
+
+    try {
+      const removed = sweepStaleMcpServersFiles({
+        dirs: [flatDir],
+        recursiveDirs: [sessionBaseDir],
+        maxAgeMs: 24 * 60 * 60 * 1000,
+        nowMs,
+        isPidAlive: (pid) => pid === 424242 || pid === process.pid,
+      });
+
+      expect(removed).toBe(3);
+      expect(existsSync(deadFlatFile)).toBe(false);
+      expect(existsSync(deadSubdirFile)).toBe(false);
+      expect(existsSync(liveExpiredFile)).toBe(false);
+      expect(existsSync(activeFile)).toBe(true);
+      expect(existsSync(liveFreshFile)).toBe(true);
+      expect(existsSync(sessionMeta)).toBe(true);
+      expect(existsSync(targetFile)).toBe(true);
+    } finally {
+      cleanupMcpServersFile(activeFile);
+    }
   });
 });

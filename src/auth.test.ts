@@ -670,11 +670,112 @@ describe("auth helpers", () => {
     expect(captured).not.toContain(rawSecret);
 
     const saved = JSON.parse(readFileSync(getConfigPath({ HOME: home }), "utf8")) as {
-      serverUrl: string;
+      serverUrl?: string;
       apiKey: string;
     };
-    expect(saved.serverUrl).toBe(DEFAULT_ELP_URL);
+    expect(saved.serverUrl).toBeUndefined();
     expect(saved.apiKey).toBe(rawSecret);
+
+    const authCheck = checkAuth({ HOME: home });
+    expect(authCheck).toMatchObject({
+      authenticated: true,
+      source: "config",
+      serverUrl: DEFAULT_ELP_URL,
+      isElp: true,
+    });
+  });
+
+  it("W3-P1-30: falls back from unreachable ELP (18790) to healthy loopback DirectGateway (18791) when apiKey is configured", async () => {
+    const home = makeTempHome();
+    const dataDir = join(home, "spore-data");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_fallback_tok\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_live_fallback_key" }),
+      "utf8",
+    );
+
+    const elpDownDirectHealthyFetch: typeof fetch = async (url) => {
+      const target = String(url);
+      if (target.startsWith(DEFAULT_ELP_URL)) {
+        throw new Error("connect ECONNREFUSED 127.0.0.1:18790");
+      }
+      if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+        return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    // 1) Env SPORE_API_KEY (sk_spore_) with ELP down and DirectGateway healthy -> clean DirectGateway fallback
+    // preserving the key's accountId so persisted sessions are not pruned during cloud outage.
+    const envWithCloudKey: NodeJS.ProcessEnv = {
+      HOME: home,
+      SPORE_DATA_DIR: dataDir,
+      SPORE_API_KEY: "sk_spore_cloud_key_123",
+    };
+    const expectedAccountId = checkAuth(envWithCloudKey).accountId;
+    const envFallback = await checkAuthAsync(envWithCloudKey, {
+      fetchImpl: elpDownDirectHealthyFetch,
+    });
+    expect(envFallback).toMatchObject({
+      authenticated: true,
+      source: "desktop-daemon",
+      serverUrl: DEFAULT_DIRECT_URL,
+      isElp: false,
+      isDirectGateway: true,
+      accountId: expectedAccountId,
+    });
+
+    // 2) Saved spore.json (both modern { apiKey } and legacy { serverUrl: DEFAULT_ELP_URL, apiKey })
+    // falls back cleanly when ELP is down.
+    const configEnv: NodeJS.ProcessEnv = { HOME: home, SPORE_DATA_DIR: dataDir };
+    for (const cfg of [
+      { apiKey: "sk_spore_saved_key_456" },
+      { serverUrl: DEFAULT_ELP_URL, apiKey: "sk_local_saved_legacy_789" },
+    ]) {
+      saveSporeConfigAtomic(cfg, configEnv);
+      const syncAccountId = checkAuth(configEnv).accountId;
+      const cfgFallback = await checkAuthAsync(configEnv, {
+        fetchImpl: elpDownDirectHealthyFetch,
+      });
+      expect(cfgFallback).toMatchObject({
+        authenticated: true,
+        source: "desktop-daemon",
+        serverUrl: DEFAULT_DIRECT_URL,
+        isElp: false,
+        isDirectGateway: true,
+        accountId: syncAccountId,
+      });
+    }
+
+    // 3) When ELP is down and DirectGateway is healthy, sk_spore_ + daemon_token WITHOUT proxy_keys.json
+    // fails closed with missing_scoped_inference_key (never leaks daemon_token).
+    const noProxyKeysDir = join(home, "no-proxy-keys");
+    mkdirSync(noProxyKeysDir, { recursive: true });
+    writeFileSync(join(noProxyKeysDir, DAEMON_TOKEN_FILENAME), "spore_daemon_only\n", "utf8");
+    const missingKeyRes = await checkAuthAsync(
+      {
+        HOME: home,
+        SPORE_DATA_DIR: noProxyKeysDir,
+        SPORE_API_KEY: "sk_spore_cloud_key_123",
+      },
+      { fetchImpl: elpDownDirectHealthyFetch },
+    );
+    expect(missingKeyRes.authenticated).toBe(false);
+    expect(missingKeyRes.reason).toBe("missing_scoped_inference_key");
+
+    // 4) When BOTH ELP and DirectGateway are down -> fails closed with elp_unavailable (never plaintext cloud).
+    const allDownRes = await checkAuthAsync(envWithCloudKey, {
+      fetchImpl: async () => {
+        throw new Error("connect ECONNREFUSED");
+      },
+    });
+    expect(allDownRes.authenticated).toBe(false);
+    expect(allDownRes.reason).toBe("elp_unavailable");
   });
 
   it("fails closed with startup tip when neither local daemon nor encrypted local proxy is detected", async () => {

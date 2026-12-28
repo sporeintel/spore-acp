@@ -427,6 +427,74 @@ export async function notifyLocalDaemonReset(options?: {
   }
 }
 
+function resolveConfiguredDirectUrl(
+  env: NodeJS.ProcessEnv,
+  config: SporeConfig,
+  explicitDirectUrl?: string,
+): string | null {
+  const configDirectUrl =
+    config.serverUrl?.trim() &&
+    isLoopbackUrl(config.serverUrl) &&
+    !isElpUrl(config.serverUrl)
+      ? config.serverUrl.trim()
+      : undefined;
+  const envDirectUrl =
+    env.SPORE_DAEMON_URL?.trim() && isLoopbackUrl(env.SPORE_DAEMON_URL)
+      ? env.SPORE_DAEMON_URL.trim()
+      : undefined;
+  const directUrl = normalizeServerUrl(
+    explicitDirectUrl?.trim() || envDirectUrl || configDirectUrl || DEFAULT_DIRECT_URL,
+  );
+  return isLoopbackUrl(directUrl) ? directUrl : null;
+}
+
+async function tryDirectGatewayFallback(
+  env: NodeJS.ProcessEnv,
+  syncResult: AuthCheckResult,
+  options?: CheckAuthAsyncOptions,
+): Promise<AuthCheckResult | null> {
+  const config = loadSporeConfig(env);
+  const directUrl = resolveConfiguredDirectUrl(env, config, options?.directUrl);
+  if (!directUrl) {
+    return null;
+  }
+
+  const probe = await probeDirectGateway({
+    url: directUrl,
+    timeoutMs: options?.timeoutMs,
+    fetchImpl: options?.fetchImpl,
+  });
+  if (!probe.healthy) {
+    return null;
+  }
+
+  const scopedInferenceKey = readScopedLocalInferenceKey(env, options?.platform);
+  const configuredKey = env.SPORE_API_KEY?.trim() || config.apiKey?.trim();
+  const effectiveLocalKey =
+    scopedInferenceKey ??
+    (configuredKey && isValidLocalKey(configuredKey) ? configuredKey : null);
+  if (!effectiveLocalKey) {
+    const daemonToken = readLocalDaemonToken(env, options?.platform);
+    if (daemonToken) {
+      return {
+        authenticated: false,
+        reason: "missing_scoped_inference_key",
+        error: MISSING_SCOPED_INFERENCE_KEY_ERROR,
+      };
+    }
+    return null;
+  }
+
+  return {
+    authenticated: true,
+    source: scopedInferenceKey ? "desktop-daemon" : syncResult.source,
+    serverUrl: directUrl,
+    isElp: false,
+    isDirectGateway: true,
+    accountId: syncResult.accountId,
+  };
+}
+
 export async function checkAuthAsync(
   env: NodeJS.ProcessEnv = process.env,
   options?: CheckAuthAsyncOptions,
@@ -443,6 +511,10 @@ export async function checkAuthAsync(
         fetchImpl: options?.fetchImpl,
       });
       if (!elpHealthy) {
+        const directFallback = await tryDirectGatewayFallback(env, syncResult, options);
+        if (directFallback) {
+          return directFallback;
+        }
         return {
           authenticated: false,
           reason: "elp_unavailable",
@@ -853,7 +925,8 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
     write(`Validating ${redactApiKey(apiKey)} against ${baseUrl}/models...`);
     const { modelCount } = await validateSporeKey(baseUrl, apiKey, { fetchImpl });
 
-    const savedPath = saveSporeConfigAtomic({ serverUrl, apiKey }, env);
+    const savedConfig: SporeConfig = useElp ? { apiKey } : { serverUrl, apiKey };
+    const savedPath = saveSporeConfigAtomic(savedConfig, env);
     const nextAccountId = deriveAccountId("key", `${serverUrl}\0${apiKey}`);
     new SessionStore({ dir: options.sessionDir, env }).pruneOtherAccounts(nextAccountId);
     write(`Saved credentials (${redactApiKey(apiKey)}) to ${savedPath} (${modelCount} models available).`);
