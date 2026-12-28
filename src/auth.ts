@@ -33,6 +33,7 @@ export interface SporeConfig {
 export type AuthFailureReason =
   | "unauthenticated"
   | "elp_unavailable"
+  | "direct_unavailable"
   | "plaintext_cloud_blocked"
   | "missing_scoped_inference_key";
 
@@ -67,6 +68,10 @@ export function deriveAccountId(kind: "key" | "direct" | "user", material: strin
 
 export function plaintextCloudBlockedError(serverUrl: string): string {
   return `Refused plaintext cloud connection to ${serverUrl}. Start Encrypted Local Proxy ("spore proxy start" or open Spore Desktop) and connect via ${DEFAULT_ELP_URL}, or use explicit local-only mode with Spore Desktop DirectGateway (${DEFAULT_DIRECT_URL}). Set ${ALLOW_PLAINTEXT_CLOUD_ENV_VAR}=1 only to opt into unencrypted cloud inference explicitly.`;
+}
+
+export function directGatewayUnavailableError(directUrl: string): string {
+  return `Spore Desktop DirectGateway is not reachable at ${directUrl}. Open Spore Desktop or run "spore start --daemon".`;
 }
 
 export function normalizeServerUrl(raw: string): string {
@@ -453,8 +458,8 @@ export async function checkAuthAsync(
       if (!directHealthy) {
         return {
           authenticated: false,
-          reason: "unauthenticated",
-          error: `Spore Desktop DirectGateway is not reachable at ${syncResult.serverUrl}. Open Spore Desktop or run "spore start --daemon".`,
+          reason: "direct_unavailable",
+          error: directGatewayUnavailableError(syncResult.serverUrl),
         };
       }
     }
@@ -463,10 +468,6 @@ export async function checkAuthAsync(
 
   const scopedInferenceKey = readScopedLocalInferenceKey(env, options?.platform);
   const daemonToken = readLocalDaemonToken(env, options?.platform);
-  if (!scopedInferenceKey && !daemonToken) {
-    return { authenticated: false, reason: "unauthenticated" };
-  }
-
   const config = loadSporeConfig(env);
   const configDirectUrl =
     config.serverUrl?.trim() &&
@@ -474,6 +475,14 @@ export async function checkAuthAsync(
     !isElpUrl(config.serverUrl)
       ? config.serverUrl.trim()
       : undefined;
+  const envDirectUrl =
+    env.SPORE_DAEMON_URL?.trim() && isLoopbackUrl(env.SPORE_DAEMON_URL)
+      ? env.SPORE_DAEMON_URL.trim()
+      : undefined;
+
+  if (!scopedInferenceKey && !daemonToken && !envDirectUrl && !configDirectUrl) {
+    return { authenticated: false, reason: "unauthenticated" };
+  }
 
   const directUrl = normalizeServerUrl(
     options?.directUrl?.trim() ||
@@ -491,7 +500,11 @@ export async function checkAuthAsync(
     fetchImpl: options?.fetchImpl,
   });
   if (!probe.healthy) {
-    return { authenticated: false, reason: "unauthenticated" };
+    return {
+      authenticated: false,
+      reason: "direct_unavailable",
+      error: directGatewayUnavailableError(directUrl),
+    };
   }
 
   if (!scopedInferenceKey) {
@@ -510,9 +523,14 @@ export async function checkAuthAsync(
       timeoutMs: options?.timeoutMs,
       fetchImpl: options?.fetchImpl,
     });
-    if (userId) {
-      accountId = deriveAccountId("user", userId);
+    if (!userId) {
+      return {
+        authenticated: false,
+        reason: "direct_unavailable",
+        error: `Spore Desktop DirectGateway at ${directUrl} reported a linked account, but /v1/daemon/status did not return a user ID. Retry once the daemon is ready.`,
+      };
     }
+    accountId = deriveAccountId("user", userId);
   }
 
   return {
@@ -745,14 +763,17 @@ export async function runTerminalLogin(options: TerminalLoginOptions = {}): Prom
       const { modelCount } = await validateSporeKey(directBaseUrl, scopedInferenceKey, { fetchImpl });
       saveSporeConfigAtomic({ serverUrl: directUrl }, env);
 
-      let nextAccountId = deriveAccountId("direct", `${directUrl}\0${scopedInferenceKey}`);
+      let nextAccountId: string | null = deriveAccountId(
+        "direct",
+        `${directUrl}\0${scopedInferenceKey}`,
+      );
       if (directProbe.linked === true && daemonToken) {
         const userId = await fetchDaemonLinkedUserId({ directUrl, daemonToken, fetchImpl });
-        if (userId) {
-          nextAccountId = deriveAccountId("user", userId);
-        }
+        nextAccountId = userId ? deriveAccountId("user", userId) : null;
       }
-      new SessionStore({ dir: options.sessionDir, env }).pruneOtherAccounts(nextAccountId);
+      if (nextAccountId) {
+        new SessionStore({ dir: options.sessionDir, env }).pruneOtherAccounts(nextAccountId);
+      }
 
       write(
         `Connected to Spore Desktop Local Daemon (${directBaseUrl}, ${modelCount} models available). Zero-login auto-connect is active.`,
