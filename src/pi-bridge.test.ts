@@ -218,4 +218,129 @@ setInterval(() => {}, 10_000);
     expect(exitEvents).toHaveLength(1);
     expect(exitEvents[0]?.type).toBe("process_exit");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "W3-P1-31: spawns Pi in its own process group and terminates grandchild processes on stop()",
+    async () => {
+      const { dir, entryPath, extPath } = makeMockPiScript(`
+import { spawn } from "node:child_process";
+const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], {
+  stdio: "ignore",
+});
+process.stdout.write(JSON.stringify({ type: "grandchild_started", pid: grand.pid }) + "\\n");
+setInterval(() => {}, 10_000);
+`);
+
+      const session = new PiRpcSession({
+        cwd: dir,
+        piEntryPath: entryPath,
+        piSporeExtensionPath: extPath,
+        commandTimeoutMs: 500,
+      });
+      sessions.push(session);
+
+      let grandchildPid = 0;
+      const grandchildReady = new Promise<number>((resolve) => {
+        session.onEvent((event) => {
+          if (event.type === "grandchild_started" && typeof event.pid === "number") {
+            resolve(event.pid);
+          }
+        });
+      });
+
+      expect(session.isRunning()).toBe(false);
+      await session.start();
+      expect(session.isRunning()).toBe(true);
+
+      grandchildPid = await grandchildReady;
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(() => process.kill(grandchildPid, 0)).not.toThrow();
+
+      await session.stop();
+      expect(session.isRunning()).toBe(false);
+
+      // Give the OS a brief moment to reap the grandchild after process-group SIGTERM.
+      let alive = true;
+      for (let i = 0; i < 20; i += 1) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+            alive = false;
+            break;
+          }
+        }
+      }
+      if (alive) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      expect(alive).toBe(false);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "W3-P1-31: kills SIGTERM-ignoring grandchild processes on SIGKILL escalation via -child.pid",
+    async () => {
+      const { dir, entryPath, extPath } = makeMockPiScript(`
+import { spawn } from "node:child_process";
+process.on("SIGTERM", () => {});
+const grand = spawn(
+  process.execPath,
+  ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 10_000);"],
+  { stdio: "ignore" },
+);
+process.stdout.write(JSON.stringify({ type: "grandchild_started", pid: grand.pid }) + "\\n");
+setInterval(() => {}, 10_000);
+`);
+
+      const session = new PiRpcSession({
+        cwd: dir,
+        piEntryPath: entryPath,
+        piSporeExtensionPath: extPath,
+        commandTimeoutMs: 500,
+      });
+      sessions.push(session);
+
+      const grandchildReady = new Promise<number>((resolve) => {
+        session.onEvent((event) => {
+          if (event.type === "grandchild_started" && typeof event.pid === "number") {
+            resolve(event.pid);
+          }
+        });
+      });
+
+      await session.start();
+      const grandchildPid = await grandchildReady;
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(() => process.kill(grandchildPid, 0)).not.toThrow();
+
+      await session.stop();
+
+      let alive = true;
+      for (let i = 0; i < 20; i += 1) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise((r) => setTimeout(r, 25));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+            alive = false;
+            break;
+          }
+        }
+      }
+      if (alive) {
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      expect(alive).toBe(false);
+    },
+  );
 });

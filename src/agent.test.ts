@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ import {
 import {
   DAEMON_TOKEN_FILENAME,
   DEFAULT_DIRECT_URL,
+  DEFAULT_ELP_URL,
   PROXY_KEYS_FILENAME,
   saveSporeConfigAtomic,
 } from "./auth.js";
@@ -46,6 +47,7 @@ afterEach(() => {
 class MockPiSession implements PiSession {
   public started = false;
   public stopped = false;
+  public running = false;
   public lastPrompt: { message: string; images?: PiImageContent[] } | null = null;
   public currentModel: PiModelInfo = {
     provider: "spore",
@@ -73,10 +75,21 @@ class MockPiSession implements PiSession {
 
   async start(): Promise<void> {
     this.started = true;
+    this.running = true;
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.running = false;
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  simulateProcessExit(code = 137): void {
+    this.running = false;
+    this.emit({ type: "process_exit", code, signal: null });
   }
 
   onEvent(listener: PiEventListener): () => void {
@@ -1733,5 +1746,411 @@ describe("Spore ACP agent", () => {
           expect(mockPi.stopped).toBe(true);
         });
     }
+  });
+
+  it("W3-P1-30: falls back from ELP to DirectGateway on cloud outage and refreshes rotated sk_local_ dynamically from proxy_keys.json", async () => {
+    const tempHome = makeSessionDir();
+    const sessionDir = makeSessionDir();
+    const dataDir = join(tempHome, "spore-data");
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, DAEMON_TOKEN_FILENAME), "spore_daemon_secret_tok\n", "utf8");
+    writeFileSync(
+      join(dataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_initial_v1" }),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      HOME: tempHome,
+      SPORE_DATA_DIR: dataDir,
+      SPORE_API_KEY: "sk_spore_cloud_key_xyz",
+    };
+
+    let elpHealthy = true;
+    const spawnedEnvs: NodeJS.ProcessEnv[] = [];
+    const spawnedSessionFiles: string[] = [];
+    const createdPis: MockPiSession[] = [];
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      env,
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target.startsWith(DEFAULT_ELP_URL)) {
+          if (elpHealthy) {
+            return new Response("ok", { status: 200 });
+          }
+          throw new Error("connect ECONNREFUSED 127.0.0.1:18790");
+        }
+        if (target === `${DEFAULT_DIRECT_URL}/healthz`) {
+          return new Response(JSON.stringify({ ok: true, mode: "direct", status: "ok" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      createPiSession: (_cwd, sessionEnv, ctx) => {
+        spawnedEnvs.push(sessionEnv);
+        spawnedSessionFiles.push(ctx.sessionFile);
+        const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+        createdPis.push(pi);
+        return pi;
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        // 1) Session starts while ELP is healthy.
+        const created = await ctx.request("session/new", { cwd: tempHome, mcpServers: [] });
+        expect(spawnedEnvs).toHaveLength(1);
+        expect(spawnedEnvs[0]?.SPORE_SERVER_URL).toBe(DEFAULT_ELP_URL);
+        expect(spawnedEnvs[0]?.SPORE_API_KEY).toBe("sk_spore_cloud_key_xyz");
+
+        // 2) Cloud outage takes ELP down -> next prompt transparently falls back to DirectGateway
+        // using fresh sk_local_ from proxy_keys.json and reusing the exact same sessionFile.
+        elpHealthy = false;
+        const turn2 = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Continue offline" }],
+        });
+        expect(turn2.stopReason).toBe("end_turn");
+        expect(createdPis[0]?.stopped).toBe(true);
+        expect(spawnedEnvs).toHaveLength(2);
+        expect(spawnedSessionFiles[1]).toBe(spawnedSessionFiles[0]);
+        expect(spawnedEnvs[1]?.SPORE_SERVER_URL).toBe(DEFAULT_DIRECT_URL);
+        expect(spawnedEnvs[1]?.SPORE_DIRECT_GATEWAY).toBe("1");
+        expect(spawnedEnvs[1]?.SPORE_API_KEY).toBe("sk_local_initial_v1");
+
+        // 3) proxy_keys.json rotates sk_local_ -> next prompt refreshes sk_local_ dynamically!
+        writeFileSync(
+          join(dataDir, PROXY_KEYS_FILENAME),
+          JSON.stringify({ local_api_key: "sk_local_rotated_v2" }),
+          "utf8",
+        );
+        const turn3 = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Use rotated local key" }],
+        });
+        expect(turn3.stopReason).toBe("end_turn");
+        expect(createdPis[1]?.stopped).toBe(true);
+        expect(spawnedEnvs).toHaveLength(3);
+        expect(spawnedSessionFiles[2]).toBe(spawnedSessionFiles[0]);
+        expect(spawnedEnvs[2]?.SPORE_API_KEY).toBe("sk_local_rotated_v2");
+      });
+
+    // 4) ELP with saved stale sk_local_ in spore.json also refreshes dynamically from proxy_keys.json.
+    const elpLocalHome = makeSessionDir();
+    const elpLocalDataDir = join(elpLocalHome, "spore-data");
+    mkdirSync(elpLocalDataDir, { recursive: true });
+    const elpLocalEnv: NodeJS.ProcessEnv = { HOME: elpLocalHome, SPORE_DATA_DIR: elpLocalDataDir };
+    saveSporeConfigAtomic({ apiKey: "sk_local_stale_in_config" }, elpLocalEnv);
+    writeFileSync(
+      join(elpLocalDataDir, PROXY_KEYS_FILENAME),
+      JSON.stringify({ local_api_key: "sk_local_fresh_from_proxy_keys" }),
+      "utf8",
+    );
+
+    const elpEnvs: NodeJS.ProcessEnv[] = [];
+    const elpLocalAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir: makeSessionDir(),
+      env: elpLocalEnv,
+      fetchImpl: async (url) => {
+        if (String(url) === `${DEFAULT_ELP_URL}/health`) {
+          return new Response("ok", { status: 200 });
+        }
+        return new Response("down", { status: 503 });
+      },
+      createPiSession: (_cwd, sessionEnv, ctx) => {
+        elpEnvs.push(sessionEnv);
+        return new MockPiSession({ sessionFile: ctx.sessionFile });
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(elpLocalAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        const created = await ctx.request("session/new", { cwd: elpLocalHome, mcpServers: [] });
+        expect(elpEnvs[0]?.SPORE_API_KEY).toBe("sk_local_fresh_from_proxy_keys");
+
+        writeFileSync(
+          join(elpLocalDataDir, PROXY_KEYS_FILENAME),
+          JSON.stringify({ local_api_key: "sk_local_rotated_elp_v3" }),
+          "utf8",
+        );
+        await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "After ELP key rotation" }],
+        });
+        expect(elpEnvs).toHaveLength(2);
+        expect(elpEnvs[1]?.SPORE_API_KEY).toBe("sk_local_rotated_elp_v3");
+      });
+  });
+
+  it("W3-P1-30: respawns crashed or dead PiRpcSession on session/prompt against persisted session file and returns actionable error on respawn failure", async () => {
+    const sessionDir = makeSessionDir();
+    const spawnedContexts: Array<{ sessionFile: string; mcpServers: PiMcpServerEntry[] }> = [];
+    const createdPis: MockPiSession[] = [];
+    let failNextStart = false;
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: (_cwd, _env, ctx) => {
+        spawnedContexts.push({ sessionFile: ctx.sessionFile, mcpServers: ctx.mcpServers });
+        const pi = new MockPiSession({ sessionFile: ctx.sessionFile });
+        if (failNextStart) {
+          failNextStart = false;
+          pi.start = async () => {
+            throw new Error("spawn ENOENT");
+          };
+        }
+        createdPis.push(pi);
+        return pi;
+      },
+    });
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        const created = await ctx.request("session/new", {
+          cwd: process.cwd(),
+          mcpServers: [
+            {
+              type: "http",
+              name: "adj-slack",
+              url: "https://slack.example.com/mcp",
+              headers: [],
+            },
+          ],
+        });
+        await ctx.request("session/set_config_option", {
+          sessionId: created.sessionId,
+          configId: "model",
+          value: "qwen4-35b-a3b:128k:personal",
+        });
+        await ctx.request("session/set_config_option", {
+          sessionId: created.sessionId,
+          configId: "thought_level",
+          value: "high",
+        });
+
+        // 1) Process emits process_exit (OOM / crash between turns) -> session/prompt cleanly respawns.
+        createdPis[0]!.simulateProcessExit(137);
+        const afterCrash = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Prompt after process_exit" }],
+        });
+        expect(afterCrash.stopReason).toBe("end_turn");
+        expect(createdPis).toHaveLength(2);
+        expect(spawnedContexts[1]?.sessionFile).toBe(spawnedContexts[0]?.sessionFile);
+        expect(spawnedContexts[1]?.mcpServers.map((s) => s.name)).toEqual(["adj-slack"]);
+        expect(createdPis[1]?.currentModel.id).toBe("qwen4-35b-a3b:128k:personal");
+        expect(createdPis[1]?.currentThinkingLevel).toBe("high");
+        expect(createdPis[1]?.lastPrompt?.message).toBe("Prompt after process_exit");
+
+        // 2) Child dies silently (isRunning() === false without process_exit) -> session/prompt respawns.
+        createdPis[1]!.running = false;
+        const afterSilentDeath = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Prompt after silent death" }],
+        });
+        expect(afterSilentDeath.stopReason).toBe("end_turn");
+        expect(createdPis).toHaveLength(3);
+        expect(createdPis[2]?.lastPrompt?.message).toBe("Prompt after silent death");
+
+        // 3) Crash + respawn failure returns clean actionable error and keeps session retryable.
+        createdPis[2]!.simulateProcessExit(1);
+        failNextStart = true;
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: created.sessionId,
+            prompt: [{ type: "text", text: "Prompt while respawn fails" }],
+          }),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("Failed to respawn Spore session"),
+        });
+
+        // 4) Subsequent retry succeeds cleanly once startup recovers.
+        const recovered = await ctx.request("session/prompt", {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Retry prompt succeeds" }],
+        });
+        expect(recovered.stopReason).toBe("end_turn");
+        expect(createdPis[4]?.lastPrompt?.message).toBe("Retry prompt succeeds");
+      });
+  });
+
+  it("W3-P1-31: stops late-finishing pendingLoads PiRpcSession when cleanupAllSessions runs during startup and sweeps stale MCP temp files on startup", async () => {
+    const sessionDir = makeSessionDir();
+    const staleAcctDir = join(sessionDir, "default_env");
+    mkdirSync(staleAcctDir, { recursive: true });
+    const staleMcpFile = join(staleAcctDir, ".spore-acp-mcp-999999-orphan.json");
+    writeFileSync(staleMcpFile, '{"version":1,"servers":[]}\n', { mode: 0o600 });
+
+    const store = new SessionStore({ dir: sessionDir, accountId: "user_alice" });
+    const sessionFile = store.ensureSessionFile("sess-race");
+    store.save({
+      sessionId: "sess-race",
+      sessionFile,
+      cwd: process.cwd(),
+      modelId: "qwen3-coder-30b:64k",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    let currentAuth = { authenticated: true, source: "env" as const, accountId: "user_alice" };
+    let resolveSlowStart!: () => void;
+    let resolveSlowStartStarted!: () => void;
+    let resolveStopCalled!: () => void;
+    const slowStartStarted = new Promise<void>((resolve) => {
+      resolveSlowStartStarted = resolve;
+    });
+    const stopCalledDuringLoad = new Promise<void>((resolve) => {
+      resolveStopCalled = resolve;
+    });
+    const slowPi = new MockPiSession({ sessionFile });
+    slowPi.start = async () => {
+      slowPi.started = true;
+      slowPi.running = true;
+      resolveSlowStartStarted();
+      await new Promise<void>((resolve) => {
+        resolveSlowStart = resolve;
+      });
+    };
+    const origStop = slowPi.stop.bind(slowPi);
+    slowPi.stop = async () => {
+      await origStop();
+      resolveStopCalled();
+    };
+
+    const agentApp = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir,
+      checkAuthFn: () => currentAuth,
+      createPiSession: () => slowPi,
+    });
+
+    // Startup sweep must have removed the dead-PID orphan MCP temp file.
+    expect(existsSync(staleMcpFile)).toBe(false);
+
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(agentApp, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+
+        const loadPromise = ctx.request("session/load", {
+          sessionId: "sess-race",
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+
+        await slowStartStarted;
+
+        // Trigger cleanupAllSessions via account switch while session/load is still awaiting pi.start().
+        currentAuth = { authenticated: true, source: "env", accountId: "user_bob" };
+        const switchPromise = ctx.request("auth/status", {});
+
+        // Wait until cleanupAllSessions has actually entered and signaled the in-flight Pi session.
+        await stopCalledDuringLoad;
+
+        // Now let the slow pi.start() finish while shutdown/switch is underway.
+        resolveSlowStart();
+
+        await switchPromise;
+        await expect(loadPromise).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("Session startup was cancelled"),
+        });
+
+        // The late-finishing PiRpcSession MUST be stopped and never leaked into sessions.
+        expect(slowPi.stopped).toBe(true);
+        await expect(
+          ctx.request("session/prompt", {
+            sessionId: "sess-race",
+            prompt: [{ type: "text", text: "Should not exist" }],
+          }),
+        ).rejects.toMatchObject({ code: -32002 });
+      });
+
+    // Also verify connection close while session/load is still awaiting pi.start() stops the late Pi session.
+    const closeSessionDir = makeSessionDir();
+    const closeStore = new SessionStore({ dir: closeSessionDir, accountId: "default_env" });
+    const closeSessionFile = closeStore.ensureSessionFile("sess-close-race");
+    closeStore.save({
+      sessionId: "sess-close-race",
+      sessionFile: closeSessionFile,
+      cwd: process.cwd(),
+      modelId: "qwen3-coder-30b:64k",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    let resolveCloseStart!: () => void;
+    let resolveCloseStarted!: () => void;
+    const closeStartEntered = new Promise<void>((resolve) => {
+      resolveCloseStarted = resolve;
+    });
+    const closeSlowPi = new MockPiSession({ sessionFile: closeSessionFile });
+    closeSlowPi.start = async () => {
+      closeSlowPi.started = true;
+      closeSlowPi.running = true;
+      resolveCloseStarted();
+      await new Promise<void>((resolve) => {
+        resolveCloseStart = resolve;
+      });
+    };
+
+    const closeAgent = createSporeAgent({
+      scriptPath: "/abs/spore-acp/dist/index.js",
+      sessionDir: closeSessionDir,
+      checkAuthFn: () => ({ authenticated: true, source: "env" }),
+      createPiSession: () => closeSlowPi,
+    });
+
+    let danglingLoad: Promise<unknown> | undefined;
+    await client()
+      .onNotification("session/update", () => {})
+      .connectWith(closeAgent, async (ctx) => {
+        await ctx.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "test-client", version: "0.0.1" },
+        });
+        danglingLoad = ctx.request("session/load", {
+          sessionId: "sess-close-race",
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+        danglingLoad.catch(() => {});
+        await closeStartEntered;
+        // Return immediately to close the ACP connection while session/load is still in flight.
+      });
+
+    // Let the slow start finish after connection.closed fired cleanupAllSessions().
+    resolveCloseStart();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeSlowPi.stopped).toBe(true);
   });
 });

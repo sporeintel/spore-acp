@@ -1,11 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { McpServer } from "@agentclientprotocol/sdk";
 
 export const MCP_SERVERS_FILE_ENV_VAR = "SPORE_ACP_MCP_SERVERS_FILE";
 export const MCP_EXPOSURE_ENV_VAR = "SPORE_ACP_MCP_EXPOSURE";
+export const MCP_SERVERS_FILE_PREFIX = ".spore-acp-mcp-";
+export const DEFAULT_STALE_MCP_FILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+const MCP_SERVERS_FILE_PID_RE = /^\.spore-acp-mcp-(\d+)-.+\.json$/;
 
 export type PiMcpExposure = "direct" | "deferred" | "codemode";
 
@@ -289,4 +301,130 @@ export function cleanupAllMcpServersFiles(): void {
   for (const filePath of [...activeMcpServersFiles]) {
     cleanupMcpServersFile(filePath);
   }
+}
+
+export interface SweepStaleMcpFilesOptions {
+  dirs?: readonly string[];
+  recursiveDirs?: readonly string[];
+  maxAgeMs?: number;
+  nowMs?: number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+function isMcpTempFilename(name: string): boolean {
+  return name.startsWith(MCP_SERVERS_FILE_PREFIX) && name.endsWith(".json");
+}
+
+function sweepSingleDirectory(
+  dirPath: string,
+  options: {
+    maxAgeMs: number;
+    nowMs: number;
+    isPidAlive: (pid: number) => boolean;
+    scanSubdirs: boolean;
+  },
+): number {
+  let entries;
+  try {
+    entries = readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const entry of entries) {
+    const fullPath = resolve(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (options.scanSubdirs) {
+        removed += sweepSingleDirectory(fullPath, { ...options, scanSubdirs: false });
+      }
+      continue;
+    }
+
+    if (!isMcpTempFilename(entry.name)) {
+      continue;
+    }
+    if (activeMcpServersFiles.has(fullPath)) {
+      continue;
+    }
+
+    let stat;
+    try {
+      stat = lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) {
+      continue;
+    }
+
+    const match = MCP_SERVERS_FILE_PID_RE.exec(entry.name);
+    const ownerPid = match ? Number.parseInt(match[1], 10) : null;
+    const isExpired = options.maxAgeMs > 0 && options.nowMs - stat.mtimeMs >= options.maxAgeMs;
+    const isOrphanedOwner = ownerPid !== null && !options.isPidAlive(ownerPid);
+
+    if (isOrphanedOwner || isExpired) {
+      try {
+        unlinkSync(fullPath);
+        removed += 1;
+      } catch {
+        // Best-effort sweep.
+      }
+    }
+  }
+
+  return removed;
+}
+
+export function sweepStaleMcpServersFiles(options: SweepStaleMcpFilesOptions = {}): number {
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_STALE_MCP_FILE_MAX_AGE_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const flatDirs = options.dirs ?? [tmpdir()];
+  const recursiveDirs = options.recursiveDirs ?? [];
+
+  const seenFlat = new Set<string>();
+  const seenRecursive = new Set<string>();
+  let removed = 0;
+
+  for (const dir of recursiveDirs) {
+    if (!dir) continue;
+    const resolved = resolve(dir);
+    if (seenRecursive.has(resolved)) continue;
+    seenRecursive.add(resolved);
+    seenFlat.add(resolved);
+    removed += sweepSingleDirectory(resolved, {
+      maxAgeMs,
+      nowMs,
+      isPidAlive,
+      scanSubdirs: true,
+    });
+  }
+
+  for (const dir of flatDirs) {
+    if (!dir) continue;
+    const resolved = resolve(dir);
+    if (seenFlat.has(resolved)) continue;
+    seenFlat.add(resolved);
+    removed += sweepSingleDirectory(resolved, {
+      maxAgeMs,
+      nowMs,
+      isPidAlive,
+      scanSubdirs: false,
+    });
+  }
+
+  return removed;
 }

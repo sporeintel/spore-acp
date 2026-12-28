@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import {
   agent,
   type AgentApp,
@@ -16,6 +17,8 @@ import {
   checkAuthAsync,
   DAEMON_TOKEN_PREFIX,
   DEFAULT_DIRECT_URL,
+  isValidLocalKey,
+  loadSporeConfig,
   MISSING_SCOPED_INFERENCE_KEY_ERROR,
   readLocalDaemonToken,
   readScopedLocalInferenceKey,
@@ -24,6 +27,7 @@ import {
   fingerprintMcpServers,
   type PiMcpServerEntry,
   resolveDefaultMcpExposure,
+  sweepStaleMcpServersFiles,
   translateAcpMcpServers,
 } from "./mcp-config.js";
 import {
@@ -66,7 +70,9 @@ interface ManagedSession {
   accountId: string;
   cwd: string;
   sessionFile: string;
+  mcpServers: PiMcpServerEntry[];
   mcpServersFingerprint: string;
+  envFingerprint: string;
   pi: PiSession;
   models: PiModelInfo[];
   currentModelId: string;
@@ -76,6 +82,19 @@ interface ManagedSession {
   activeTurn: ActiveTurn | null;
   exited: boolean;
   unsubscribeExit: () => void;
+}
+
+function fingerprintSessionEnv(sessionEnv: NodeJS.ProcessEnv): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        serverUrl: sessionEnv.SPORE_SERVER_URL ?? "",
+        apiKey: sessionEnv.SPORE_API_KEY ?? "",
+        directGateway: sessionEnv.SPORE_DIRECT_GATEWAY ?? "",
+        daemonUrl: sessionEnv.SPORE_DAEMON_URL ?? "",
+      }),
+    )
+    .digest("hex");
 }
 
 export interface CreatePiSessionContext {
@@ -222,15 +241,27 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
 
   const sessions = new Map<string, ManagedSession>();
   const pendingLoads = new Map<string, Promise<ManagedSession>>();
+  const inFlightPis = new Set<PiSession>();
+  const inFlightStarts = new Set<Promise<unknown>>();
+  let cleanupEpoch = 0;
   let activeAccountId: string | null = null;
+
+  sweepStaleMcpServersFiles({
+    dirs: [tmpdir()],
+    recursiveDirs: [sessionStore.getBaseDir()],
+  });
 
   const isTransientAuthUnavailable = (reason?: AuthFailureReason): boolean =>
     reason === "elp_unavailable" || reason === "direct_unavailable";
 
   const cleanupAllSessions = async () => {
+    cleanupEpoch += 1;
     const active = [...sessions.values()];
+    const startingPis = [...inFlightPis];
+    const startingPromises = [...inFlightStarts];
     sessions.clear();
     pendingLoads.clear();
+    inFlightPis.clear();
     for (const s of active) {
       const turn = s.activeTurn;
       if (turn) {
@@ -239,7 +270,11 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       }
       s.unsubscribeExit();
     }
-    await Promise.allSettled(active.map((s) => s.pi.stop()));
+    await Promise.allSettled([
+      ...active.map((s) => s.pi.stop()),
+      ...startingPis.map((pi) => pi.stop()),
+      ...startingPromises,
+    ]);
   };
 
   const resolveAuthAccountId = (auth: AuthCheckResult): string => {
@@ -254,7 +289,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       if (isTransientAuthUnavailable(auth.reason)) {
         return null;
       }
-      if (sessions.size > 0) {
+      if (sessions.size > 0 || pendingLoads.size > 0 || inFlightPis.size > 0) {
         await cleanupAllSessions();
       }
       const isExplicitLogout = auth.reason === undefined || auth.reason === "unauthenticated";
@@ -308,31 +343,52 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       delete sanitizedEnv.SPORE_API_KEY;
     }
 
-    if (auth.source !== "desktop-daemon") {
-      if (auth.serverUrl) {
-        sanitizedEnv.SPORE_SERVER_URL = auth.serverUrl;
+    const liveScopedKey = readScopedLocalInferenceKey(env);
+
+    if (auth.source === "desktop-daemon" || auth.isDirectGateway) {
+      const envKey = sanitizedEnv.SPORE_API_KEY?.trim();
+      const configKey = loadSporeConfig(env).apiKey?.trim();
+      const fallbackConfiguredLocalKey =
+        auth.source !== "desktop-daemon"
+          ? envKey && isValidLocalKey(envKey)
+            ? envKey
+            : configKey && isValidLocalKey(configKey)
+              ? configKey
+              : null
+          : null;
+      const scopedKey = liveScopedKey ?? fallbackConfiguredLocalKey;
+      if (!scopedKey) {
+        throw RequestError.authRequired(
+          {
+            authMethods: [TERMINAL_AUTH_METHOD_ID],
+            reason: "missing_scoped_inference_key",
+          },
+          MISSING_SCOPED_INFERENCE_KEY_ERROR,
+        );
       }
-      return sanitizedEnv;
+      const serverUrl = auth.serverUrl ?? DEFAULT_DIRECT_URL;
+      return {
+        ...sanitizedEnv,
+        SPORE_SERVER_URL: serverUrl,
+        SPORE_API_KEY: scopedKey,
+        SPORE_DIRECT_GATEWAY: "1",
+        SPORE_DAEMON_URL: serverUrl,
+      };
     }
 
-    const scopedKey = readScopedLocalInferenceKey(env);
-    if (!scopedKey) {
-      throw RequestError.authRequired(
-        {
-          authMethods: [TERMINAL_AUTH_METHOD_ID],
-          reason: "missing_scoped_inference_key",
-        },
-        MISSING_SCOPED_INFERENCE_KEY_ERROR,
-      );
+    if (auth.isElp && liveScopedKey) {
+      const envKey = sanitizedEnv.SPORE_API_KEY?.trim();
+      const configKey = loadSporeConfig(env).apiKey?.trim();
+      const activeConfiguredKey = envKey || configKey;
+      if (!activeConfiguredKey || isValidLocalKey(activeConfiguredKey)) {
+        sanitizedEnv.SPORE_API_KEY = liveScopedKey;
+      }
     }
-    const serverUrl = auth.serverUrl ?? DEFAULT_DIRECT_URL;
-    return {
-      ...sanitizedEnv,
-      SPORE_SERVER_URL: serverUrl,
-      SPORE_API_KEY: scopedKey,
-      SPORE_DIRECT_GATEWAY: "1",
-      SPORE_DAEMON_URL: serverUrl,
-    };
+
+    if (auth.serverUrl) {
+      sanitizedEnv.SPORE_SERVER_URL = auth.serverUrl;
+    }
+    return sanitizedEnv;
   };
 
   const translateSessionMcpServers = (
@@ -358,130 +414,234 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     title?: string;
     createdAt?: string;
   }): Promise<ManagedSession> => {
+    const startEpoch = cleanupEpoch;
     const pi = createPiSession(params.cwd, params.sessionEnv, {
       sessionId: params.sessionId,
       sessionFile: params.sessionFile,
       mcpServers: params.mcpServers,
     });
-    await pi.start();
+    inFlightPis.add(pi);
 
-    let allModels: PiModelInfo[] = [];
-    let state: { model?: PiModelInfo; thinkingLevel?: string } = {};
-    let thinkingLevels: string[] = [];
-
-    try {
-      [allModels, state, thinkingLevels] = await Promise.all([
-        pi.getAvailableModels().catch(() => []),
-        pi.getState().catch(() => ({})),
-        pi.getAvailableThinkingLevels().catch(() => []),
-      ]);
-    } catch (err) {
-      await pi.stop().catch(() => {});
-      throw RequestError.internalError(
-        err instanceof Error ? err.message : String(err),
-        "Failed to initialize Spore session.",
-      );
-    }
-
-    const models = allModels.filter((m) => m.provider === "spore");
-    if (models.length === 0) {
-      await pi.stop().catch(() => {});
-      throw RequestError.internalError(
-        { reason: "no_spore_models" },
-        "No Spore models are currently available. Start a local model in Spore Desktop or check your Spore connection and try again.",
-      );
-    }
-
-    const activeSporeModelId =
-      state.model?.provider === "spore" && state.model.id ? state.model.id : "";
-    const candidateModelIds: string[] = [];
-    for (const id of [params.preferredModelId, activeSporeModelId, models[0]?.id]) {
-      if (id && !candidateModelIds.includes(id)) {
-        candidateModelIds.push(id);
+    const abortIfStale = async (): Promise<void> => {
+      if (cleanupEpoch !== startEpoch) {
+        await pi.stop().catch(() => {});
+        throw RequestError.internalError(
+          { reason: "session_startup_aborted" },
+          "Session startup was cancelled because the agent is shutting down or switching accounts.",
+        );
       }
-    }
-
-    let currentModelId = "";
-    let modelSelectionError: string | undefined;
-
-    for (const candidateId of candidateModelIds) {
-      if (state.model?.provider === "spore" && state.model.id === candidateId) {
-        currentModelId = candidateId;
-        break;
-      }
-      try {
-        const switched = await pi.setModel("spore", candidateId);
-        if (switched?.id && (!switched.provider || switched.provider === "spore")) {
-          currentModelId = switched.id;
-          thinkingLevels = await pi.getAvailableThinkingLevels().catch(() => thinkingLevels);
-          break;
-        }
-        modelSelectionError = `Pi returned non-Spore model "${switched?.provider ?? "unknown"}/${switched?.id ?? ""}" when activating "${candidateId}".`;
-      } catch (err) {
-        modelSelectionError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    if (!currentModelId) {
-      await pi.stop().catch(() => {});
-      throw RequestError.internalError(
-        { reason: "spore_model_activation_failed", detail: modelSelectionError },
-        "Failed to activate a Spore model for this session. Start a local model in Spore Desktop or check your Spore connection and try again.",
-      );
-    }
-
-    let currentThinkingLevel = state.thinkingLevel ?? thinkingLevels[0] ?? "";
-    if (
-      params.preferredThinkingLevel &&
-      currentThinkingLevel !== params.preferredThinkingLevel &&
-      (thinkingLevels.length === 0 || thinkingLevels.includes(params.preferredThinkingLevel))
-    ) {
-      try {
-        await pi.setThinkingLevel(params.preferredThinkingLevel);
-        currentThinkingLevel = params.preferredThinkingLevel;
-      } catch {
-        // Keep Pi's active thinking level if restoring the saved level fails.
-      }
-    }
-
-    const managed: ManagedSession = {
-      id: params.sessionId,
-      accountId: params.accountId,
-      cwd: params.cwd,
-      sessionFile: params.sessionFile,
-      mcpServersFingerprint: fingerprintMcpServers(params.mcpServers),
-      pi,
-      models,
-      currentModelId,
-      thinkingLevels,
-      currentThinkingLevel,
-      ...(params.title ? { title: params.title } : {}),
-      activeTurn: null,
-      exited: false,
-      unsubscribeExit: () => {},
     };
 
-    managed.unsubscribeExit = pi.onEvent((event) => {
-      if (event.type === "process_exit") {
-        managed.exited = true;
+    const startPromise = (async (): Promise<ManagedSession> => {
+      try {
+        await pi.start();
+        await abortIfStale();
+
+        let allModels: PiModelInfo[] = [];
+        let state: { model?: PiModelInfo; thinkingLevel?: string } = {};
+        let thinkingLevels: string[] = [];
+
+        try {
+          [allModels, state, thinkingLevels] = await Promise.all([
+            pi.getAvailableModels().catch(() => []),
+            pi.getState().catch(() => ({})),
+            pi.getAvailableThinkingLevels().catch(() => []),
+          ]);
+        } catch (err) {
+          await pi.stop().catch(() => {});
+          throw RequestError.internalError(
+            err instanceof Error ? err.message : String(err),
+            "Failed to initialize Spore session.",
+          );
+        }
+
+        await abortIfStale();
+
+        const models = allModels.filter((m) => m.provider === "spore");
+        if (models.length === 0) {
+          await pi.stop().catch(() => {});
+          throw RequestError.internalError(
+            { reason: "no_spore_models" },
+            "No Spore models are currently available. Start a local model in Spore Desktop or check your Spore connection and try again.",
+          );
+        }
+
+        const activeSporeModelId =
+          state.model?.provider === "spore" && state.model.id ? state.model.id : "";
+        const candidateModelIds: string[] = [];
+        for (const id of [params.preferredModelId, activeSporeModelId, models[0]?.id]) {
+          if (id && !candidateModelIds.includes(id)) {
+            candidateModelIds.push(id);
+          }
+        }
+
+        let currentModelId = "";
+        let modelSelectionError: string | undefined;
+
+        for (const candidateId of candidateModelIds) {
+          if (state.model?.provider === "spore" && state.model.id === candidateId) {
+            currentModelId = candidateId;
+            break;
+          }
+          try {
+            const switched = await pi.setModel("spore", candidateId);
+            if (switched?.id && (!switched.provider || switched.provider === "spore")) {
+              currentModelId = switched.id;
+              thinkingLevels = await pi.getAvailableThinkingLevels().catch(() => thinkingLevels);
+              break;
+            }
+            modelSelectionError = `Pi returned non-Spore model "${switched?.provider ?? "unknown"}/${switched?.id ?? ""}" when activating "${candidateId}".`;
+          } catch (err) {
+            modelSelectionError = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        await abortIfStale();
+
+        if (!currentModelId) {
+          await pi.stop().catch(() => {});
+          throw RequestError.internalError(
+            { reason: "spore_model_activation_failed", detail: modelSelectionError },
+            "Failed to activate a Spore model for this session. Start a local model in Spore Desktop or check your Spore connection and try again.",
+          );
+        }
+
+        let currentThinkingLevel = state.thinkingLevel ?? thinkingLevels[0] ?? "";
+        if (
+          params.preferredThinkingLevel &&
+          currentThinkingLevel !== params.preferredThinkingLevel &&
+          (thinkingLevels.length === 0 || thinkingLevels.includes(params.preferredThinkingLevel))
+        ) {
+          try {
+            await pi.setThinkingLevel(params.preferredThinkingLevel);
+            currentThinkingLevel = params.preferredThinkingLevel;
+          } catch {
+            // Keep Pi's active thinking level if restoring the saved level fails.
+          }
+        }
+
+        await abortIfStale();
+
+        const managed: ManagedSession = {
+          id: params.sessionId,
+          accountId: params.accountId,
+          cwd: params.cwd,
+          sessionFile: params.sessionFile,
+          mcpServers: [...params.mcpServers],
+          mcpServersFingerprint: fingerprintMcpServers(params.mcpServers),
+          envFingerprint: fingerprintSessionEnv(params.sessionEnv),
+          pi,
+          models,
+          currentModelId,
+          thinkingLevels,
+          currentThinkingLevel,
+          ...(params.title ? { title: params.title } : {}),
+          activeTurn: null,
+          exited: false,
+          unsubscribeExit: () => {},
+        };
+
+        managed.unsubscribeExit = pi.onEvent((event) => {
+          if (event.type === "process_exit") {
+            managed.exited = true;
+          }
+        });
+
+        const now = new Date().toISOString();
+        params.store.save({
+          sessionId: params.sessionId,
+          sessionFile: params.sessionFile,
+          cwd: params.cwd,
+          modelId: currentModelId,
+          accountId: params.accountId,
+          ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
+          ...(params.title ? { title: params.title } : {}),
+          createdAt: params.createdAt ?? now,
+          updatedAt: now,
+        });
+
+        sessions.set(params.sessionId, managed);
+        return managed;
+      } finally {
+        inFlightPis.delete(pi);
       }
-    });
+    })();
 
-    const now = new Date().toISOString();
-    params.store.save({
-      sessionId: params.sessionId,
-      sessionFile: params.sessionFile,
-      cwd: params.cwd,
-      modelId: currentModelId,
-      accountId: params.accountId,
-      ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
-      ...(params.title ? { title: params.title } : {}),
-      createdAt: params.createdAt ?? now,
-      updatedAt: now,
-    });
+    inFlightStarts.add(startPromise);
+    try {
+      return await startPromise;
+    } finally {
+      inFlightStarts.delete(startPromise);
+    }
+  };
 
-    sessions.set(params.sessionId, managed);
-    return managed;
+  const ensureLiveSession = async (
+    session: ManagedSession,
+    auth: AuthCheckResult,
+    accountId: string,
+    store: SessionStore,
+  ): Promise<ManagedSession> => {
+    const freshSessionEnv = resolveSessionEnv(auth);
+    const freshEnvFingerprint = fingerprintSessionEnv(freshSessionEnv);
+    const isDead = session.exited || session.pi.isRunning?.() === false;
+    const envChanged = session.envFingerprint !== freshEnvFingerprint;
+
+    if (!isDead && !envChanged) {
+      return session;
+    }
+
+    const inFlight = pendingLoads.get(session.id);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const respawnEpoch = cleanupEpoch;
+    const wasExited = session.exited;
+    session.exited = true;
+    session.unsubscribeExit();
+    if (!wasExited) {
+      await session.pi.stop().catch(() => {});
+    }
+
+    if (cleanupEpoch !== respawnEpoch) {
+      throw RequestError.internalError(
+        { reason: "session_startup_aborted" },
+        "Session respawn was cancelled because the agent is shutting down or switching accounts.",
+      );
+    }
+
+    const persisted = store.load(session.id);
+    const respawnPromise = startManagedSession({
+      sessionId: session.id,
+      accountId,
+      store,
+      cwd: persisted?.cwd ?? session.cwd,
+      sessionFile: persisted?.sessionFile ?? session.sessionFile,
+      mcpServers: session.mcpServers,
+      sessionEnv: freshSessionEnv,
+      preferredModelId: persisted?.modelId ?? session.currentModelId,
+      preferredThinkingLevel: persisted?.thinkingLevel ?? session.currentThinkingLevel,
+      title: persisted?.title ?? session.title,
+      createdAt: persisted?.createdAt,
+    })
+      .catch((err) => {
+        if (err instanceof RequestError) {
+          throw err;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw RequestError.internalError(
+          { reason: "session_respawn_failed", detail },
+          `Failed to respawn Spore session after process exit: ${detail}. Retry the prompt or start a new session.`,
+        );
+      })
+      .finally(() => {
+        if (pendingLoads.get(session.id) === respawnPromise) {
+          pendingLoads.delete(session.id);
+        }
+      });
+
+    pendingLoads.set(session.id, respawnPromise);
+    return respawnPromise;
   };
 
   const loadOrResumeSession = async (
@@ -495,15 +655,19 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       throw RequestError.invalidParams({ sessionId }, "Invalid sessionId.");
     }
 
+    const loadEpoch = cleanupEpoch;
     const translatedMcpServers =
       rawMcpServers !== undefined ? translateSessionMcpServers(rawMcpServers) : undefined;
+    const sessionEnv = resolveSessionEnv(auth);
+    const envFingerprint = fingerprintSessionEnv(sessionEnv);
 
     const existing = sessions.get(sessionId);
-    if (existing && !existing.exited && existing.accountId === accountId) {
+    const existingAlive = Boolean(existing && !existing.exited && existing.pi.isRunning?.() !== false);
+    if (existing && existingAlive && existing.accountId === accountId) {
       const mcpServersUnchanged =
         translatedMcpServers === undefined ||
         fingerprintMcpServers(translatedMcpServers) === existing.mcpServersFingerprint;
-      if (mcpServersUnchanged) {
+      if (mcpServersUnchanged && existing.envFingerprint === envFingerprint) {
         store.update(sessionId, { updatedAt: new Date().toISOString() });
         return existing;
       }
@@ -518,7 +682,7 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       existing.unsubscribeExit();
       await existing.pi.stop().catch(() => {});
     }
-    if (existing && (existing.exited || existing.accountId !== accountId)) {
+    if (existing && (!existingAlive || existing.accountId !== accountId)) {
       const turn = existing.activeTurn;
       if (turn) {
         turn.cancelled = true;
@@ -529,6 +693,13 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       if (!existing.exited) {
         await existing.pi.stop().catch(() => {});
       }
+    }
+
+    if (cleanupEpoch !== loadEpoch) {
+      throw RequestError.internalError(
+        { reason: "session_startup_aborted" },
+        "Session startup was cancelled because the agent is shutting down or switching accounts.",
+      );
     }
 
     const inFlight = pendingLoads.get(sessionId);
@@ -547,14 +718,16 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       store,
       cwd: requestedCwd || persisted.cwd,
       sessionFile: persisted.sessionFile,
-      mcpServers: translatedMcpServers ?? [],
-      sessionEnv: resolveSessionEnv(auth),
+      mcpServers: translatedMcpServers ?? existing?.mcpServers ?? [],
+      sessionEnv,
       preferredModelId: persisted.modelId,
       preferredThinkingLevel: persisted.thinkingLevel,
       title: persisted.title,
       createdAt: persisted.createdAt,
     }).finally(() => {
-      pendingLoads.delete(sessionId);
+      if (pendingLoads.get(sessionId) === loadPromise) {
+        pendingLoads.delete(sessionId);
+      }
     });
 
     pendingLoads.set(sessionId, loadPromise);
@@ -671,11 +844,12 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/set_config_option", async ({ params }) => {
-    const { accountId, store } = await ensureAuthenticated();
-    const session = sessions.get(params.sessionId);
+    const { auth, accountId, store } = await ensureAuthenticated();
+    let session = sessions.get(params.sessionId);
     if (!session || session.accountId !== accountId) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
+    session = await ensureLiveSession(session, auth, accountId, store);
 
     const value = typeof params.value === "string" ? params.value : String(params.value);
 
@@ -713,8 +887,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
   });
 
   app.onRequest("session/prompt", async ({ params, client }) => {
-    const { accountId, store } = await ensureAuthenticated();
-    const session = sessions.get(params.sessionId);
+    const { auth, accountId, store } = await ensureAuthenticated();
+    let session = sessions.get(params.sessionId);
     if (!session || session.accountId !== accountId) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
@@ -729,6 +903,15 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     const { message, images } = promptBlocksToPiInput(params.prompt);
     if (!message && images.length === 0) {
       return { stopReason: "end_turn" as const };
+    }
+
+    session = await ensureLiveSession(session, auth, accountId, store);
+
+    if (session.activeTurn !== null) {
+      throw RequestError.invalidParams(
+        { sessionId: session.id },
+        "A prompt is already active on this session",
+      );
     }
 
     if (!session.title) {
