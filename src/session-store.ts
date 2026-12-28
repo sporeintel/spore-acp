@@ -27,9 +27,13 @@ export interface PersistedSessionRecord {
   accountId?: string;
   thinkingLevel?: string;
   title?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
   createdAt: string;
   updatedAt: string;
 }
+
+export type PersistedSession = PersistedSessionRecord;
 
 export interface ListSessionsOptions {
   cwd?: string;
@@ -98,6 +102,14 @@ function isPathInsideDir(baseDir: string, candidatePath: string): boolean {
   const normalizedCandidate = resolve(candidatePath);
   const prefix = normalizedBase.endsWith(sep) ? normalizedBase : `${normalizedBase}${sep}`;
   return normalizedCandidate.startsWith(prefix);
+}
+
+function normalizeOptionalMetadataField(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.includes("\0")) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
 
 export class SessionStore {
@@ -212,6 +224,8 @@ export class SessionStore {
 
     const effectiveAccountId =
       this.accountId ?? (record.accountId?.trim() ? sanitizeAccountScope(record.accountId) : undefined);
+    const worktreePath = normalizeOptionalMetadataField(record.worktreePath);
+    const worktreeBranch = normalizeOptionalMetadataField(record.worktreeBranch);
 
     const normalized: PersistedSessionRecord = {
       sessionId: record.sessionId,
@@ -221,6 +235,8 @@ export class SessionStore {
       ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
       ...(record.thinkingLevel ? { thinkingLevel: record.thinkingLevel } : {}),
       ...(typeof record.title === "string" && record.title.trim() ? { title: record.title.trim() } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(worktreeBranch ? { worktreeBranch } : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -298,6 +314,9 @@ export class SessionStore {
       return null;
     }
 
+    const worktreePath = normalizeOptionalMetadataField(record.worktreePath);
+    const worktreeBranch = normalizeOptionalMetadataField(record.worktreeBranch);
+
     return {
       sessionId: record.sessionId,
       sessionFile: resolvedSessionFile,
@@ -308,6 +327,8 @@ export class SessionStore {
         ? { thinkingLevel: record.thinkingLevel }
         : {}),
       ...(typeof record.title === "string" && record.title.trim() ? { title: record.title.trim() } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(worktreeBranch ? { worktreeBranch } : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -438,7 +459,10 @@ export class SessionStore {
   update(
     sessionId: string,
     patch: Partial<
-      Pick<PersistedSessionRecord, "cwd" | "modelId" | "thinkingLevel" | "title" | "updatedAt">
+      Pick<
+        PersistedSessionRecord,
+        "cwd" | "modelId" | "thinkingLevel" | "title" | "worktreePath" | "worktreeBranch" | "updatedAt"
+      >
     >,
   ): PersistedSessionRecord | null {
     const existing = this.load(sessionId);
