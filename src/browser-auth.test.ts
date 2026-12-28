@@ -5,6 +5,7 @@ import {
   loginViaBrowser,
   openerCommand,
   openUrlBestEffort,
+  resolveAppUrl,
   startCliCallbackServer,
   type CliCallbackServer,
   type OpenerSpawn,
@@ -51,8 +52,8 @@ describe("browser auth URL and opener", () => {
     expect(openerCommand("darwin", "https://example.com/auth")).toEqual(["open", ["https://example.com/auth"]]);
     expect(openerCommand("linux", "https://example.com/auth")).toEqual(["xdg-open", ["https://example.com/auth"]]);
     expect(openerCommand("win32", "https://example.com/auth")).toEqual([
-      "cmd",
-      ["/c", "start", "", "https://example.com/auth"],
+      "rundll32.exe",
+      ["url.dll,FileProtocolHandler", "https://example.com/auth"],
     ]);
 
     const calls: Array<{ command: string; args: string[] }> = [];
@@ -67,6 +68,11 @@ describe("browser auth URL and opener", () => {
     expect(calls).toEqual([
       { command: "open", args: ["https://app.sporeintel.com/auth/cli?port=1&state=ab"] },
     ]);
+
+    openUrlBestEffort("file:///C:/Windows/System32/calc.exe", spawnImpl, "win32");
+    openUrlBestEffort("http://evil.example/auth", spawnImpl, "win32");
+    openUrlBestEffort("https://app.sporeintel.com&calc.exe/auth", spawnImpl, "win32");
+    expect(calls).toHaveLength(1);
 
     expect(() =>
       openUrlBestEffort(
@@ -90,6 +96,31 @@ describe("browser auth URL and opener", () => {
       "darwin",
     );
     expect(() => onError?.(new Error("ENOENT"))).not.toThrow();
+  });
+
+  it("validates appUrl scheme/host and reconstructs auth URLs strictly from parsed.origin", () => {
+    expect(resolveAppUrl("https://app.sporeintel.com/extra/path?x=1&calc.exe#frag")).toBe("https://app.sporeintel.com");
+    expect(resolveAppUrl("http://localhost:3000/ignored")).toBe("http://localhost:3000");
+    expect(resolveAppUrl("http://127.0.0.1:3000/")).toBe("http://127.0.0.1:3000");
+
+    const rebuilt = buildCliAuthUrl("https://app.sporeintel.com/foo&calc.exe?a=b", 51234, "ab".repeat(16));
+    expect(rebuilt).toBe(
+      `https://app.sporeintel.com/auth/cli?port=51234&state=${"ab".repeat(16)}&client=Spore%20ACP`,
+    );
+
+    for (const bad of [
+      "http://app.sporeintel.com",
+      "http://evil.example:3000",
+      "file:///C:/Windows/System32/calc.exe",
+      "javascript:alert(1)",
+      "https://app.sporeintel.com&calc.exe",
+      "https://user:pass@app.sporeintel.com",
+      "https://app.sporeintel.com\ncalc.exe",
+    ]) {
+      expect(() => resolveAppUrl(bad)).toThrow();
+      expect(() => buildCliAuthUrl(bad, 51234, "ab".repeat(16))).toThrow();
+      expect(() => openerCommand("win32", bad)).toThrow();
+    }
   });
 });
 
@@ -263,19 +294,20 @@ describe("loopback callback server", () => {
     expect(envPreflight.status).toBe(204);
     expect(envPreflight.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:5173");
 
-    const nonHttpSession = track(
-      await startCliCallbackServer({
-        appUrl: "file:///tmp/app",
-        state,
-        timeoutMs: 5000,
-      }),
-    );
-    const nullOriginPreflight = await fetch(`http://127.0.0.1:${nonHttpSession.port}/callback`, {
+    const nullOriginPreflight = await fetch(`http://127.0.0.1:${envSession.port}/callback`, {
       method: "OPTIONS",
       headers: { Origin: "null" },
     });
     expect(nullOriginPreflight.status).toBe(403);
     expect(nullOriginPreflight.headers.get("access-control-allow-origin")).toBeNull();
+
+    await expect(
+      startCliCallbackServer({
+        appUrl: "file:///tmp/app",
+        state,
+        timeoutMs: 5000,
+      }),
+    ).rejects.toThrow();
   });
 
   it("prints the clickable URL when the opener fails and resolves on callback", async () => {
