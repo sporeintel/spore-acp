@@ -1,10 +1,39 @@
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { format } from "node:util";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { AGENT_VERSION, createSporeAgent } from "./agent.js";
 import { runTerminalLogin, runTerminalLogout } from "./auth.js";
 import { cleanupAllMcpServersFiles } from "./mcp-config.js";
 import { stopAllPiRpcSessions } from "./pi-bridge.js";
+
+export {
+  assertValidWorktreeBaseRef,
+  assertValidWorktreeBranchName,
+  createIsolatedWorktree,
+  DEFAULT_GIT_TIMEOUT_MS,
+  DEFAULT_WORKTREES_REL_DIR,
+  deriveWorktreeDirectoryName,
+  inspectGitRepository,
+  isPathInsideCanonicalRoot,
+  isPathStrictlyInsideCanonicalRoot,
+  isValidWorktreeBaseRef,
+  isValidWorktreeBranchName,
+  MAX_BASE_REF_LENGTH,
+  MAX_BRANCH_NAME_LENGTH,
+  removeIsolatedWorktree,
+  resolveContainedWorktreesDir,
+  WorktreeIsolationError,
+  type CreatedIsolatedWorktree,
+  type CreateIsolatedWorktreeOptions,
+  type GitRepositoryInspection,
+  type InspectGitRepositoryOptions,
+  type RemovedIsolatedWorktree,
+  type RemoveIsolatedWorktreeOptions,
+  type WorktreeIsolationErrorCode,
+} from "./worktree-isolation.js";
 
 function redirectConsoleToStderr(): void {
   const writeStderr = (...args: unknown[]) => {
@@ -102,8 +131,20 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  cleanupAllMcpServersFiles();
-  process.stderr.write(`[spore-acp] fatal: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
-  process.exit(1);
-});
+function isDirectEntrypoint(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(argv1) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectEntrypoint()) {
+  main().catch((err) => {
+    cleanupAllMcpServersFiles();
+    process.stderr.write(`[spore-acp] fatal: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

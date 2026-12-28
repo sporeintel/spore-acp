@@ -279,4 +279,79 @@ describe("SessionStore", () => {
     expect(bobStore.list()).toEqual([]);
     expect(readdirSync(baseDir)).toEqual([]);
   });
+
+  it("persists optional worktreePath and worktreeBranch while remaining backwards-compatible with legacy JSON files", () => {
+    const sessionDir = makeTempDir("spore-acp-wt-store-");
+    const store = new SessionStore({ dir: sessionDir });
+
+    const legacyId = "legacy-session-001";
+    const legacyFile = store.ensureSessionFile(legacyId);
+    writeFileSync(
+      store.getMetadataPath(legacyId),
+      JSON.stringify({
+        sessionId: legacyId,
+        sessionFile: legacyFile,
+        cwd: "/Users/dev/project",
+        modelId: "m1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+
+    const legacyLoaded = store.load(legacyId);
+    expect(legacyLoaded).toEqual({
+      sessionId: legacyId,
+      sessionFile: legacyFile,
+      cwd: "/Users/dev/project",
+      modelId: "m1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(legacyLoaded?.worktreePath).toBeUndefined();
+    expect(legacyLoaded?.worktreeBranch).toBeUndefined();
+
+    const wtSessionId = "worktree-session-001";
+    const wtSessionFile = store.ensureSessionFile(wtSessionId);
+    const saved = store.save({
+      sessionId: wtSessionId,
+      sessionFile: wtSessionFile,
+      cwd: "/Users/dev/project/.spore/worktrees/feat--sp-271",
+      modelId: "m1",
+      worktreePath: "/Users/dev/project/.spore/worktrees/feat--sp-271",
+      worktreeBranch: "feat/sp-271",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    expect(saved.worktreePath).toBe("/Users/dev/project/.spore/worktrees/feat--sp-271");
+    expect(saved.worktreeBranch).toBe("feat/sp-271");
+
+    const reloaded = new SessionStore({ dir: sessionDir }).load(wtSessionId);
+    expect(reloaded).toEqual({
+      sessionId: wtSessionId,
+      sessionFile: wtSessionFile,
+      cwd: "/Users/dev/project/.spore/worktrees/feat--sp-271",
+      modelId: "m1",
+      worktreePath: "/Users/dev/project/.spore/worktrees/feat--sp-271",
+      worktreeBranch: "feat/sp-271",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+
+    const patchedTitle = store.update(wtSessionId, {
+      title: "Isolated cowork session",
+      updatedAt: "2026-01-02T01:00:00.000Z",
+    });
+    expect(patchedTitle?.worktreePath).toBe("/Users/dev/project/.spore/worktrees/feat--sp-271");
+    expect(patchedTitle?.worktreeBranch).toBe("feat/sp-271");
+
+    const cleared = store.update(wtSessionId, {
+      worktreePath: undefined,
+      worktreeBranch: undefined,
+      updatedAt: "2026-01-02T02:00:00.000Z",
+    });
+    expect(cleared?.worktreePath).toBeUndefined();
+    expect(cleared?.worktreeBranch).toBeUndefined();
+    expect(store.load(wtSessionId)?.worktreePath).toBeUndefined();
+  });
 });

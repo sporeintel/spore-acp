@@ -412,6 +412,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
     preferredModelId?: string;
     preferredThinkingLevel?: string;
     title?: string;
+    worktreePath?: string;
+    worktreeBranch?: string;
     createdAt?: string;
   }): Promise<ManagedSession> => {
     const startEpoch = cleanupEpoch;
@@ -556,6 +558,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
           accountId: params.accountId,
           ...(currentThinkingLevel ? { thinkingLevel: currentThinkingLevel } : {}),
           ...(params.title ? { title: params.title } : {}),
+          ...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+          ...(params.worktreeBranch ? { worktreeBranch: params.worktreeBranch } : {}),
           createdAt: params.createdAt ?? now,
           updatedAt: now,
         });
@@ -622,6 +626,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       preferredModelId: persisted?.modelId ?? session.currentModelId,
       preferredThinkingLevel: persisted?.thinkingLevel ?? session.currentThinkingLevel,
       title: persisted?.title ?? session.title,
+      worktreePath: persisted?.worktreePath,
+      worktreeBranch: persisted?.worktreeBranch,
       createdAt: persisted?.createdAt,
     })
       .catch((err) => {
@@ -723,6 +729,8 @@ export function createSporeAgent(options: SporeAgentOptions = {}): AgentApp {
       preferredModelId: persisted.modelId,
       preferredThinkingLevel: persisted.thinkingLevel,
       title: persisted.title,
+      worktreePath: persisted.worktreePath,
+      worktreeBranch: persisted.worktreeBranch,
       createdAt: persisted.createdAt,
     }).finally(() => {
       if (pendingLoads.get(sessionId) === loadPromise) {
